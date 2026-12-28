@@ -1,0 +1,39 @@
+# 字串值可使用 ${VAR} 或 ${VAR:-預設值} 引用環境變數 / .env。
+
+server:
+  host: "${SERVER_HOST:-127.0.0.1}"
+  port: "${SERVER_PORT:-8000}"
+  log_level: "${LOG_LEVEL:-info}"
+  jpeg_quality: 80            # MJPEG 壓縮品質 1-100
+
+model:
+  path: "${MODEL_PATH:-models/yolov8n.onnx}"
+  input_size: [640, 640]      # [寬, 高]，需與匯出 ONNX 時的尺寸一致
+  conf_threshold: 0.4
+  iou_threshold: 0.45
+  providers: "${ORT_PROVIDERS:-CPUExecutionProvider}"   # 也可寫成 YAML 清單
+  target_classes: [person, bicycle, car, motorcycle, bus, truck]   # [] 代表全部類別
+  mock_mode: "${MOCK_MODE:-true}"
+
+streams:
+  - id: cam-01
+    name: "示範攝影機"
+    url: "${CAM_01_URL:-mock://demo}"
+    enabled: true
+    location: { lat: 25.0339, lng: 121.5645 }   # WGS84，供 WebGIS 使用
+    roi_polygons:
+      # 座標為相對畫面寬高的比例（0.0-1.0），更換解析度時不需重畫
+      - name: crossing
+        points: [[0.38, 0.46], [0.66, 0.46], [0.74, 0.95], [0.30, 0.95]]
+
+  - id: cam-02
+    name: "RTSP 範例"
+    url: "${CAM_02_URL:-rtsp://localhost:8554/cam-02}"
+    enabled: false
+    location: { lat: 25.0478, lng: 121.5170 }
+    roi_polygons: []
+
+events:
+  cooldown_seconds: 10        # 同一串流、同一區域、同一類別的最短事件間隔
+  webhook_url: "${WEBHOOK_URL:-}"
+  max_history: 200            # 記憶體 Ring Buffer 保留的事件數

@@ -1,0 +1,187 @@
+"""讀取 YAML 設定檔，展開環境變數，並以 Pydantic v2 驗證。"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+import yaml
+from dotenv import dotenv_values
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = "configs/config.yaml"
+
+_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+UnitFloat = Annotated[float, Field(ge=0.0, le=1.0)]
+Point = tuple[UnitFloat, UnitFloat]
+
+
+class _Section(BaseModel):
+    """設定區塊基底：不可變，且拒絕未知欄位以便及早發現拼字錯誤。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class ServerConfig(_Section):
+    """HTTP 伺服器設定。"""
+
+    host: str = "127.0.0.1"
+    port: int = Field(default=8000, ge=1, le=65535)
+    log_level: Literal["critical", "error", "warning", "info", "debug"] = "info"
+    jpeg_quality: int = Field(default=80, ge=1, le=100)
+
+
+class ModelConfig(_Section):
+    """ONNX 模型與推論設定。"""
+
+    path: Path = Path("models/yolov8n.onnx")
+    input_size: tuple[Annotated[int, Field(gt=0)], Annotated[int, Field(gt=0)]] = (640, 640)
+    conf_threshold: UnitFloat = 0.4
+    iou_threshold: UnitFloat = 0.45
+    providers: list[str] = Field(default=["CPUExecutionProvider"], min_length=1)
+    target_classes: list[str] = []
+    mock_mode: bool = True
+
+    @field_validator("providers", mode="before")
+    @classmethod
+    def _split_providers(cls, value: Any) -> Any:
+        """允許以逗號分隔字串設定，方便從環境變數傳入。"""
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
+
+    @field_validator("path")
+    @classmethod
+    def _resolve_path(cls, value: Path) -> Path:
+        """相對路徑一律以專案根目錄為準。"""
+        return PROJECT_ROOT / value
+
+
+class Location(_Section):
+    """WGS84 座標，供 WebGIS 整合使用。"""
+
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+
+
+class RoiPolygon(_Section):
+    """ROI 多邊形，頂點為相對畫面寬高的比例（0.0-1.0）。"""
+
+    name: str = Field(min_length=1)
+    points: list[Point] = Field(min_length=3)
+
+
+class StreamConfig(_Section):
+    """單一影像來源設定。"""
+
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    name: str = ""
+    url: str = Field(min_length=1)
+    enabled: bool = True
+    location: Location
+    roi_polygons: list[RoiPolygon] = []
+
+    @model_validator(mode="after")
+    def _unique_zone_names(self) -> StreamConfig:
+        names = [zone.name for zone in self.roi_polygons]
+        if len(names) != len(set(names)):
+            raise ValueError(f"串流 {self.id} 的 roi_polygons name 不可重複")
+        return self
+
+    @property
+    def source_type(self) -> Literal["mock", "file", "network"]:
+        """依 URL 判斷來源：模擬畫面、本地檔案或網路串流。"""
+        if self.url.startswith("mock://"):
+            return "mock"
+        return "network" if "://" in self.url else "file"
+
+    @property
+    def source(self) -> str:
+        """可直接交給 OpenCV 開啟的來源；本地相對路徑以專案根目錄為準。"""
+        if self.source_type == "file":
+            return str(PROJECT_ROOT / Path(self.url).expanduser())
+        return self.url
+
+    @property
+    def safe_url(self) -> str:
+        """隱藏帳號密碼後的 URL，供日誌與 API 顯示。"""
+        if self.source_type != "network":
+            return self.url
+        # 貪婪比對到最後一個 @：密碼含未編碼的 # 或 / 時也不會外洩
+        without_credentials = re.sub(r"://.*@", "://***@", self.url)
+        # query 也可能帶有 token 或密碼，一併隱藏
+        return re.sub(r"\?.*", "?***", without_credentials)
+
+
+class EventsConfig(_Section):
+    """事件規則與通知設定。"""
+
+    cooldown_seconds: float = Field(default=10.0, ge=0)
+    webhook_url: HttpUrl | None = None
+    max_history: int = Field(default=200, ge=1)
+
+    @field_validator("webhook_url", mode="before")
+    @classmethod
+    def _empty_to_none(cls, value: Any) -> Any:
+        return None if value == "" else value
+
+
+class AppConfig(_Section):
+    """完整應用程式設定。"""
+
+    server: ServerConfig = ServerConfig()
+    model: ModelConfig = ModelConfig()
+    streams: list[StreamConfig] = Field(min_length=1)
+    events: EventsConfig = EventsConfig()
+
+    @model_validator(mode="after")
+    def _unique_stream_ids(self) -> AppConfig:
+        ids = [stream.id for stream in self.streams]
+        if len(ids) != len(set(ids)):
+            raise ValueError("streams 的 id 不可重複")
+        return self
+
+
+def expand_env(value: Any, env: Mapping[str, str | None]) -> Any:
+    """遞迴展開 ``${VAR}`` 與 ``${VAR:-預設值}``；空字串視同未設定。
+
+    在 YAML 解析之後才展開，因此密碼中的 ``#``、``:`` 等字元不會破壞語法。
+    """
+    if isinstance(value, dict):
+        return {key: expand_env(item, env) for key, item in value.items()}
+    if isinstance(value, list):
+        return [expand_env(item, env) for item in value]
+    if not isinstance(value, str):
+        return value
+
+    def replace(match: re.Match[str]) -> str:
+        name, default = match.group(1), match.group(2)
+        resolved = env.get(name) or default
+        if resolved is None:
+            raise ValueError(f"設定檔引用了未設定的環境變數：{name}")
+        return resolved
+
+    return _ENV_PATTERN.sub(replace, value)
+
+
+def load_config(
+    path: str | Path | None = None, env: Mapping[str, str | None] | None = None
+) -> AppConfig:
+    """載入並驗證設定。
+
+    Args:
+        path: YAML 路徑；省略時採用環境變數 ``VISION_CONFIG`` 或預設路徑。
+        env: 用於展開的環境變數；省略時為 ``.env`` 加上系統環境變數（後者優先）。
+    """
+    if env is None:
+        env = {**dotenv_values(PROJECT_ROOT / ".env"), **os.environ}
+    config_path = PROJECT_ROOT / (path or env.get("VISION_CONFIG") or DEFAULT_CONFIG_PATH)
+    if not config_path.is_file():
+        raise FileNotFoundError(f"找不到設定檔：{config_path}")
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    return AppConfig.model_validate(expand_env(raw, env))

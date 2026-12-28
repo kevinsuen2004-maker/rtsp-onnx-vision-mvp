@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 機密設定
+.env
+.env.*
+!.env.example
+
+# 模型與測試影片
+*.onnx
+*.pt
+*.engine
+/models/
+/samples/
+*.mp4
+*.avi
+*.mkv
+*.mov
+
+# 編輯器 / 系統
+.idea/
+.vscode/
+.DS_Store
+*.log
