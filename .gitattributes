@@ -1,0 +1,2 @@
+# 確保在 Windows 上 checkout 後 shell 腳本仍可執行
+*.sh text eol=lf

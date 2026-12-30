@@ -2,11 +2,7 @@
 
 即時 RTSP 影像串流與 YOLOv8（ONNX Runtime）物件偵測的輕量 MVP。偵測事件帶有經緯度，可直接接上 WebGIS 圖台。
 
-> **開發進度**：專案分三批完成，目前完成至第 2 批。
->
-> - [x] 第 1 批：專案設定、影像擷取（`src/capture`）、推論與繪圖（`src/inference`）
-> - [x] 第 2 批：事件規則、Webhook、API 與 WebSocket、應用程式進入點
-> - [ ] 第 3 批：網頁介面、模型匯出與推流腳本、Docker Compose、單元測試
+![網頁介面：即時影像、偵測框、ROI 與事件清單](docs/screenshot.jpg)
 
 ## 特色
 
@@ -48,11 +44,27 @@ uvicorn src.main:app --reload
 
 或使用設定檔中的位址與連接埠：`python -m src.main`。預設為模擬模式，不需模型或攝影機。
 
-網頁介面於第 3 批提供，在此之前可直接開啟：
+啟動後開啟 <http://localhost:8000>，即可看到即時影像、偵測框與事件清單。互動式 API 文件位於 <http://localhost:8000/docs>。
 
-- 即時影像：<http://localhost:8000/api/streams/cam-01/mjpeg>
-- 最近事件：<http://localhost:8000/api/events>
-- API 文件：<http://localhost:8000/docs>
+## 以 RTSP 串流測試
+
+需要 Docker 與 FFmpeg。Windows 請在 Git Bash 或 WSL 中執行 `.sh` 腳本。
+
+1. 啟動 MediaMTX（本機 RTSP 伺服器）：
+
+   ```bash
+   docker compose up -d
+   ```
+
+2. 推送測試影像並保持執行。不指定影片時會推送測試圖案：
+
+   ```bash
+   ./scripts/push_sample_rtsp.sh samples/demo.mp4
+   ```
+
+3. 在 `.env` 設定 `CAM_01_URL=rtsp://localhost:8554/cam-01`，再重新啟動服務。
+
+中斷推流腳本後，網頁會顯示重新連線中；重新推流即會自動恢復。
 
 ## API
 
@@ -127,9 +139,18 @@ WebSocket 訊息以 `type` 區分：
 
 ### 使用真實模型
 
-1. 將 YOLOv8 的 ONNX 檔放到 `models/yolov8n.onnx`（匯出腳本於第 3 批提供）。
+1. 匯出 ONNX 模型。`ultralytics` 依賴的 `opencv-python` 會與本專案的 headless 版衝突，請使用獨立虛擬環境：
+
+   ```bash
+   python -m venv .venv-export
+   source .venv-export/bin/activate
+   pip install ultralytics onnx
+   python scripts/export_onnx.py --weights yolov8n.pt
+   ```
+
+   模型會輸出至 `models/yolov8n.onnx`。
 2. 在 `.env` 設定 `MOCK_MODE=false`。
-3. `input_size` 為 `[寬, 高]`，必須與匯出尺寸一致，不符時啟動會直接報錯。
+3. `input_size` 為 `[寬, 高]`，必須與匯出時的 `--input-size` 一致，不符時啟動會直接報錯。
 
 類別名稱會自動讀取模型內的 metadata，沒有時採用 COCO 80 類。
 
@@ -159,7 +180,20 @@ src/api/routes.py            REST、MJPEG 與首頁
 src/api/ws.py                WebSocket 廣播
 src/pipeline.py              串接各模組的處理執行緒
 src/main.py                  FastAPI 進入點與生命週期
+web/index.html               網頁介面（免打包）
+scripts/export_onnx.py       YOLOv8 .pt 轉 .onnx
+scripts/push_sample_rtsp.sh  FFmpeg 循環推流
+docker-compose.yml           MediaMTX 測試伺服器
+tests/                       單元測試
 ```
+
+## 測試
+
+```bash
+pytest
+```
+
+測試不需要模型檔、攝影機或網路。
 
 ## 範圍限制
 

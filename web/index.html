@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RTSP 即時物件偵測</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M4 2h8l3 12H1z' fill='none' stroke='%23f2c230' stroke-width='2'/></svg>">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #14181b;
+    --panel: #1c2226;
+    --line: #313a40;
+    --text: #e6eaec;
+    --muted: #9aa7ae;
+    --roi: #f2c230;      /* 與畫面上的 ROI 線條同色 */
+    --ok: #5cc98b;
+    --warn: #f0a04b;
+    --bad: #ef7067;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, "PingFang TC", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
+  }
+  h1, h2, p, dl, dd, ol { margin: 0; padding: 0; }
+  h1 { font-size: 18px; font-weight: 650; }
+  h2 { font-size: 15px; font-weight: 650; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px;
+    padding: 12px 20px; border-bottom: 1px solid var(--line);
+  }
+  header h1 { margin-right: auto; }
+  .state { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
+  .state::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .state[data-level="ok"]::before { background: var(--ok); }
+  .state[data-level="warn"]::before { background: var(--warn); }
+  .state[data-level="bad"]::before { background: var(--bad); }
+  .mode { color: var(--roi); }
+
+  main {
+    display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px;
+    max-width: 1680px; margin: 0 auto; padding: 20px;
+  }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 12px; min-height: 36px; }
+  .bar .state { margin-left: auto; }
+  select {
+    max-width: 100%; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--panel); color: var(--text); font: inherit;
+  }
+  select:focus-visible { outline: 2px solid var(--roi); outline-offset: 2px; }
+  .screen {
+    position: relative; display: grid; place-items: center; aspect-ratio: 16 / 9; overflow: hidden;
+    background: #000; border: 1px solid var(--line); border-radius: 6px;
+  }
+  .screen img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  .screen p { padding: 16px; color: var(--muted); text-align: center; }
+
+  .facts { display: flex; flex-wrap: wrap; gap: 12px 36px; margin-top: 14px; }
+  .facts dt { color: var(--muted); font-size: 13px; }
+  .facts dd { font-size: 18px; font-variant-numeric: tabular-nums; }
+
+  .events { display: flex; flex-direction: column; min-width: 0; }
+  .events .bar { justify-content: space-between; }
+  .count { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .list { position: relative; flex: 1; min-height: 320px; }
+  ol {
+    position: absolute; inset: 0; overflow-y: auto; list-style: none;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  }
+  li { display: grid; grid-template-columns: 1fr auto; gap: 0 12px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  li.new { animation: arrive 1.6s ease-out; }
+  @keyframes arrive { from { background: rgb(242 194 48 / .28); } }
+  li strong { font-weight: 600; overflow-wrap: anywhere; }
+  li span { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  li time, li .score { text-align: right; font-variant-numeric: tabular-nums; }
+  li .zone { color: var(--roi); }
+  .empty { position: absolute; inset: 0; padding: 40px 24px; color: var(--muted); text-align: center; }
+  [hidden] { display: none !important; }
+
+  @media (max-width: 960px) {
+    main { grid-template-columns: minmax(0, 1fr); padding: 14px; }
+    .list { flex: none; height: 420px; }
+  }
+  @media (prefers-reduced-motion: reduce) { li.new { animation: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>RTSP 即時物件偵測</h1>
+  <span class="mode" id="mode" hidden>模擬偵測</span>
+  <span class="state" id="socket" role="status">連線中</span>
+</header>
+
+<main>
+  <section aria-label="即時影像">
+    <div class="bar">
+      <select id="picker" aria-label="選擇攝影機"></select>
+      <span class="state" id="stream-state">讀取中</span>
+    </div>
+    <div class="screen">
+      <p id="notice">正在載入影像</p>
+      <img id="video" alt="標註偵測框的即時影像" hidden>
+    </div>
+    <dl class="facts">
+      <div><dt>偵測 FPS</dt><dd id="fps">–</dd></div>
+      <div><dt>來源 FPS</dt><dd id="capture-fps">–</dd></div>
+      <div><dt>位置（緯度, 經度）</dt><dd id="location">–</dd></div>
+    </dl>
+  </section>
+
+  <section class="events" aria-label="即時事件">
+    <div class="bar"><h2>即時事件</h2><span class="count" id="count"></span></div>
+    <div class="list">
+      <ol id="events" tabindex="0" aria-label="事件清單"></ol>
+      <p class="empty" id="empty">尚無事件。物件進入監看區域時會顯示在這裡。</p>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+
+const MAX_EVENTS = 50;
+const LABELS = {
+  person: "行人", bicycle: "自行車", car: "汽車", motorcycle: "機車", bus: "公車", truck: "卡車",
+};
+const STATES = {
+  connected: ["影像連線正常", "ok"],
+  connecting: ["影像連線中", "warn"],
+  reconnecting: ["影像中斷，重新連線中", "bad"],
+  stopped: ["影像已停止", "bad"],
+};
+
+const $ = (id) => document.getElementById(id);
+const video = $("video");
+const seen = new Set();          // 目前清單中的 event_id，用來排除重複
+let streams = [];
+let current = null;              // 目前觀看的 stream id
+let socketDelay = 1000;
+let videoTimer = 0;
+
+function setState(element, text, level) {
+  if (element.textContent !== text) element.textContent = text;
+  element.dataset.level = level;
+}
+
+async function getJson(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+  return response.json();
+}
+
+/* ---------- 影像 ---------- */
+
+function showNotice(text) {
+  $("notice").textContent = text;
+  $("notice").hidden = false;
+  video.hidden = true;
+}
+
+function playVideo() {
+  clearTimeout(videoTimer);
+  if (!current) return;
+  showNotice("正在載入影像");
+  // 加上時間戳記，確保重新建立連線而不是沿用已中斷的回應
+  video.src = `/api/streams/${encodeURIComponent(current)}/mjpeg?t=${Date.now()}`;
+}
+
+video.addEventListener("load", () => { video.hidden = false; $("notice").hidden = true; });
+video.addEventListener("error", () => {
+  showNotice("影像連線中斷，稍後自動重試");
+  clearTimeout(videoTimer);
+  videoTimer = setTimeout(playVideo, 3000);
+});
+
+function selectStream(id) {
+  current = id;
+  const stream = streams.find((item) => item.id === id);
+  $("location").textContent = `${stream.location.lat.toFixed(5)}, ${stream.location.lng.toFixed(5)}`;
+  showStats(stream);
+  playVideo();
+}
+
+function showStats(stats) {
+  const [text, level] = STATES[stats.status] ?? [stats.status, "warn"];
+  setState($("stream-state"), text, level);
+  $("fps").textContent = stats.fps.toFixed(1);
+  $("capture-fps").textContent = stats.capture_fps.toFixed(1);
+}
+
+$("picker").addEventListener("change", (event) => selectStream(event.target.value));
+
+/* ---------- 事件 ---------- */
+
+function cell(tag, text, className = "") {
+  const element = document.createElement(tag);
+  element.textContent = text;       // 一律以純文字寫入，避免 HTML 注入
+  element.className = className;
+  return element;
+}
+
+function addEvent(event, isNew) {
+  if (seen.has(event.event_id)) return;
+  seen.add(event.event_id);
+
+  const item = document.createElement("li");
+  item.dataset.id = event.event_id;
+  if (isNew) item.className = "new";
+  const date = new Date(event.timestamp);
+  const time = cell("time", date.toLocaleTimeString("zh-TW", { hour12: false }));
+  time.dateTime = event.timestamp;
+  time.title = date.toLocaleString("zh-TW", { hour12: false });
+  const stream = streams.find((entry) => entry.id === event.stream_id);
+  const place = cell("span", stream?.name ?? event.stream_id);
+  if (event.zone) place.append("，", cell("span", event.zone, "zone"));
+  item.append(
+    cell("strong", LABELS[event.label] ?? event.label),
+    time,
+    place,
+    cell("span", `信心 ${Math.round(event.confidence * 100)}%`, "score"),
+  );
+
+  const list = $("events");
+  list.prepend(item);
+  while (list.children.length > MAX_EVENTS) {
+    seen.delete(list.lastElementChild.dataset.id);
+    list.lastElementChild.remove();
+  }
+  $("empty").hidden = true;
+  $("count").textContent = `最近 ${list.children.length} 筆`;
+}
+
+/* ---------- 連線 ---------- */
+
+/** 載入初始狀態；每次 WebSocket 連上都會執行，補齊離線期間的資料。 */
+async function refresh() {
+  const [health, allStreams, events] = await Promise.all([
+    getJson("/api/health"), getJson("/api/streams"), getJson(`/api/events?limit=${MAX_EVENTS}`),
+  ]);
+  $("mode").hidden = !health.mock_mode;
+  streams = allStreams.filter((stream) => stream.enabled);
+  $("picker").replaceChildren(...streams.map((stream) => new Option(stream.name, stream.id)));
+
+  // 清空後重建，讓離線期間的事件依正確順序插入
+  seen.clear();
+  $("events").replaceChildren();
+  $("empty").hidden = false;
+  $("count").textContent = "";
+  events.reverse().forEach((event) => addEvent(event, false));
+
+  if (!streams.length) {
+    current = null;
+    setState($("stream-state"), "沒有啟用的攝影機", "warn");
+    showNotice("請在 configs/config.yaml 啟用至少一路串流");
+    return;
+  }
+  const next = streams.some((stream) => stream.id === current) ? current : streams[0].id;
+  $("picker").value = next;
+  selectStream(next);
+}
+
+function connect() {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  const socket = new WebSocket(`${scheme}://${location.host}/ws/events`);
+  let pending = [];                 // refresh 完成前收到的事件先暫存
+
+  socket.addEventListener("open", async () => {
+    try {
+      await refresh();
+      pending.forEach((event) => addEvent(event, true));
+      pending = null;
+      socketDelay = 1000;
+      setState($("socket"), "即時連線中", "ok");
+    } catch (error) {
+      console.error(error);
+      socket.close();               // 交由 close 事件重試
+    }
+  });
+
+  socket.addEventListener("message", (message) => {
+    const { type, data } = JSON.parse(message.data);
+    if (type === "event") {
+      if (pending) pending.push(data); else addEvent(data, true);
+    } else if (type === "stats") {
+      const stats = data.streams.find((item) => item.stream_id === current);
+      if (stats) showStats(stats);
+    }
+  });
+
+  socket.addEventListener("close", () => {
+    setState($("socket"), "伺服器連線中斷，重試中", "bad");
+    setState($("stream-state"), "狀態未知", "warn");
+    $("fps").textContent = $("capture-fps").textContent = "–";
+    // 伺服器正常關閉時 <img> 不會觸發 error，需主動移除停住的舊畫面
+    clearTimeout(videoTimer);
+    video.removeAttribute("src");
+    showNotice("與伺服器中斷連線，恢復後會自動播放");
+    setTimeout(connect, socketDelay);
+    socketDelay = Math.min(socketDelay * 2, 15000);
+  });
+}
+
+connect();
+</script>
+</body>
+</html>

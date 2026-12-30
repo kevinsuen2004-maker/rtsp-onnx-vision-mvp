@@ -1,0 +1,14 @@
+# 本機測試用 RTSP 伺服器：docker compose up -d
+# 任何人都能推流與讀取，因此只開放本機連線。
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:1.17.0
+    restart: unless-stopped
+    environment:
+      MTX_RTSPTRANSPORTS: tcp   # 容器內的 UDP 需要額外對應連接埠，測試時只用 TCP
+      MTX_RTMP: "no"
+      MTX_HLS: "no"
+      MTX_WEBRTC: "no"
+      MTX_SRT: "no"
+    ports:
+      - "127.0.0.1:8554:8554"
