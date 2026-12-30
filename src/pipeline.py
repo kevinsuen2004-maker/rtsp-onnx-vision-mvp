@@ -1,0 +1,220 @@
+"""串接擷取、推論、事件與輸出。
+
+每路串流有一條處理執行緒負責 CPU 密集工作；事件與 JPEG 透過
+``call_soon_threadsafe`` 交回 event loop，因此 loop 端的狀態不需要加鎖。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+import cv2
+import numpy as np
+
+from src.api.ws import EventHub
+from src.capture import Frame, FpsCounter, RtspReader, StreamStatus
+from src.config import AppConfig, StreamConfig
+from src.events import DetectionEvent, EventStore, RuleEngine, WebhookNotifier
+from src.inference import Detector, annotate
+
+logger = logging.getLogger(__name__)
+
+
+class StreamWorker:
+    """單一串流的處理執行緒。"""
+
+    def __init__(
+        self,
+        stream: StreamConfig,
+        detector: Detector,
+        rules: RuleEngine,
+        on_event: Callable[[DetectionEvent], None],
+        jpeg_quality: int,
+        loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        self.stream = stream
+        self.viewers = 0  # MJPEG 觀看人數；為 0 時略過繪圖與編碼以節省 CPU
+        self._detector = detector
+        self._rules = rules
+        self._on_event = on_event
+        self._jpeg_quality = jpeg_quality
+        self._loop = loop
+        self._reader = RtspReader(stream)
+        self._fps = FpsCounter()
+        self._stop_event = threading.Event()
+        self._closing = False
+        self._jpeg = b""
+        self._jpeg_seq = 0
+        self._jpeg_updated = asyncio.Event()
+        self._thread = threading.Thread(target=self._run, name=f"worker-{stream.id}", daemon=True)
+
+    @property
+    def status(self) -> StreamStatus:
+        """來源連線狀態。"""
+        return self._reader.status
+
+    @property
+    def fps(self) -> float:
+        """完成偵測的處理 FPS。"""
+        return self._fps.value
+
+    @property
+    def capture_fps(self) -> float:
+        """來源抓幀 FPS。"""
+        return self._reader.fps
+
+    @property
+    def jpeg_seq(self) -> int:
+        """最新 JPEG 的序號。"""
+        return self._jpeg_seq
+
+    def start(self) -> None:
+        """啟動抓幀與處理執行緒。"""
+        self._reader.start()
+        self._thread.start()
+
+    def stop(self) -> None:
+        """停止並等待兩條執行緒結束（阻塞呼叫）。"""
+        self._stop_event.set()
+        self._reader.stop()
+        self._thread.join(timeout=5)
+        if self._thread.is_alive():
+            logger.warning("[%s] 處理執行緒未能及時結束", self.stream.id)
+
+    def close_viewers(self) -> None:
+        """結束所有 MJPEG 觀看者；必須在 event loop 執行緒呼叫。"""
+        self._closing = True
+        self._jpeg_updated.set()
+
+    async def next_jpeg(self, last_seq: int) -> tuple[int, bytes] | None:
+        """等待比 ``last_seq`` 更新的 JPEG；服務關閉時回傳 None。"""
+        while not self._closing and self._jpeg_seq <= last_seq:
+            await self._jpeg_updated.wait()
+        return None if self._closing else (self._jpeg_seq, self._jpeg)
+
+    def _run(self) -> None:
+        """執行緒主迴圈：永遠處理最新一幀，來不及處理的畫面直接略過。"""
+        last_seq = 0
+        while not self._stop_event.is_set():
+            try:
+                frame = self._reader.wait_next(last_seq, timeout=1.0)
+                if frame is not None:
+                    last_seq = frame.seq
+                    self._process(frame)
+                elif self.viewers and self.status is not StreamStatus.CONNECTED:
+                    self._publish_jpeg(self._placeholder())
+            except Exception:  # 單幀失敗不應終止整路串流
+                logger.exception("[%s] 處理畫面時發生錯誤", self.stream.id)
+                self._stop_event.wait(1.0)
+
+    def _process(self, frame: Frame) -> None:
+        """偵測、評估規則，並在有人觀看時輸出標註畫面。"""
+        detections = self._detector.detect(frame.image, frame.timestamp)
+        self._fps.tick()
+        height, width = frame.image.shape[:2]
+        for event in self._rules.evaluate(detections, (width, height), frame.timestamp):
+            self._post(self._on_event, event)
+        if self.viewers:
+            self._publish_jpeg(
+                annotate(frame.image, detections, self.stream.roi_polygons, self.fps)
+            )
+
+    def _placeholder(self) -> np.ndarray:
+        """斷線時的提示畫面，避免觀看者誤把舊畫面當成即時影像。"""
+        image = np.full((360, 640, 3), 32, dtype=np.uint8)
+        cv2.putText(image, f"{self.stream.id}: {self.status.value}", (24, 185),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (200, 200, 200), 2, cv2.LINE_AA)
+        return image
+
+    def _publish_jpeg(self, image: np.ndarray) -> None:
+        """編碼 JPEG 並交給 event loop。"""
+        ok, buffer = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, self._jpeg_quality])
+        if ok:
+            self._post(self._set_jpeg, buffer.tobytes())
+
+    def _set_jpeg(self, data: bytes) -> None:
+        """更新最新 JPEG 並喚醒所有等待者（在 event loop 執行）。"""
+        self._jpeg = data
+        self._jpeg_seq += 1
+        self._jpeg_updated.set()
+        if not self._closing:
+            self._jpeg_updated = asyncio.Event()
+
+    def _post(self, callback: Callable[..., None], *args: Any) -> None:
+        """從處理執行緒排程 callback 到 event loop；停止後不再排程。"""
+        if not self._stop_event.is_set():
+            self._loop.call_soon_threadsafe(callback, *args)
+
+
+class Pipeline:
+    """管理所有串流、事件暫存、廣播與通知；必須在 event loop 中建立。"""
+
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self.started_at = time.monotonic()
+        self.detector = Detector(config.model)
+        self.store = EventStore(config.events.max_history)
+        self.hub = EventHub()
+        webhook_url = config.events.webhook_url
+        self._notifier = WebhookNotifier(str(webhook_url) if webhook_url else None)
+        self._stats_task: asyncio.Task[None] | None = None
+        loop = asyncio.get_running_loop()
+        self.workers: dict[str, StreamWorker] = {
+            stream.id: StreamWorker(
+                stream=stream,
+                detector=self.detector,
+                rules=RuleEngine(stream, config.events.cooldown_seconds),
+                on_event=self._handle_event,
+                jpeg_quality=config.server.jpeg_quality,
+                loop=loop,
+            )
+            for stream in config.streams
+            if stream.enabled
+        }
+
+    def start(self) -> None:
+        """啟動通知、統計與所有串流。"""
+        self._notifier.start()
+        self._stats_task = asyncio.create_task(self._broadcast_stats(), name="stats-broadcast")
+        for worker in self.workers.values():
+            worker.start()
+
+    def close_connections(self) -> None:
+        """結束不會自行終止的 MJPEG 回應，讓伺服器得以關閉。"""
+        for worker in self.workers.values():
+            worker.close_viewers()
+
+    async def stop(self) -> None:
+        """停止所有執行緒、釋放 VideoCapture，並送完剩餘通知。"""
+        self.close_connections()
+        if self._stats_task is not None:
+            self._stats_task.cancel()
+            await asyncio.gather(self._stats_task, return_exceptions=True)
+        await asyncio.gather(*(asyncio.to_thread(w.stop) for w in self.workers.values()))
+        await self._notifier.stop()
+
+    def _handle_event(self, event: DetectionEvent) -> None:
+        """事件進入暫存、WebSocket 與 Webhook。"""
+        self.store.append(event)
+        self.hub.broadcast("event", event.model_dump(mode="json"))
+        self._notifier.submit(event)
+
+    async def _broadcast_stats(self) -> None:
+        """每秒廣播各串流的狀態與 FPS。"""
+        while True:
+            streams = [
+                {
+                    "stream_id": worker.stream.id,
+                    "status": worker.status.value,
+                    "fps": round(worker.fps, 1),
+                    "capture_fps": round(worker.capture_fps, 1),
+                }
+                for worker in self.workers.values()
+            ]
+            self.hub.broadcast("stats", {"streams": streams})
+            await asyncio.sleep(1.0)

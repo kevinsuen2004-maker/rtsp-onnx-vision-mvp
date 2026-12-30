@@ -2,10 +2,10 @@
 
 即時 RTSP 影像串流與 YOLOv8（ONNX Runtime）物件偵測的輕量 MVP。偵測事件帶有經緯度，可直接接上 WebGIS 圖台。
 
-> **開發進度**：專案分三批完成，目前為第 1 批。
+> **開發進度**：專案分三批完成，目前完成至第 2 批。
 >
 > - [x] 第 1 批：專案設定、影像擷取（`src/capture`）、推論與繪圖（`src/inference`）
-> - [ ] 第 2 批：事件規則、Webhook、API 與 WebSocket、應用程式進入點
+> - [x] 第 2 批：事件規則、Webhook、API 與 WebSocket、應用程式進入點
 > - [ ] 第 3 批：網頁介面、模型匯出與推流腳本、Docker Compose、單元測試
 
 ## 特色
@@ -23,13 +23,11 @@ flowchart LR
     S["RTSP / 影片檔 / mock://"] --> R["RtspReader<br/>最新幀覆蓋"]
     R --> D["Detector<br/>ONNX Runtime"]
     D --> V["Visualizer"]
-    D -.-> E["事件規則<br/>ROI + Cooldown"]
-    V -.-> M["MJPEG"]
-    E -.-> W["WebSocket"]
-    E -.-> H["Webhook"]
+    D --> E["事件規則<br/>ROI + Cooldown"]
+    V --> M["MJPEG"]
+    E --> W["WebSocket"]
+    E --> H["Webhook"]
 ```
-
-虛線部分於第 2 批完成。
 
 ## 安裝
 
@@ -42,31 +40,62 @@ pip install -r requirements.txt
 cp .env.example .env             # 可省略，預設即為模擬模式
 ```
 
-## 試跑第 1 批
-
-以下指令擷取一張模擬畫面、執行偵測並存成 `preview.jpg`：
+## 執行
 
 ```bash
-python - <<'PY'
-import cv2
-from src.capture import RtspReader
-from src.config import load_config
-from src.inference import Detector, annotate
-
-config = load_config()
-stream = config.streams[0]
-detector = Detector(config.model)
-reader = RtspReader(stream)
-reader.start()
-frame = reader.wait_next(timeout=10)
-reader.stop()
-if frame is None:
-    raise SystemExit("10 秒內沒有收到畫面")
-detections = detector.detect(frame.image, frame.timestamp)
-cv2.imwrite("preview.jpg", annotate(frame.image, detections, stream.roi_polygons))
-print(*detections, sep="\n")
-PY
+uvicorn src.main:app --reload
 ```
+
+或使用設定檔中的位址與連接埠：`python -m src.main`。預設為模擬模式，不需模型或攝影機。
+
+網頁介面於第 3 批提供，在此之前可直接開啟：
+
+- 即時影像：<http://localhost:8000/api/streams/cam-01/mjpeg>
+- 最近事件：<http://localhost:8000/api/events>
+- API 文件：<http://localhost:8000/docs>
+
+## API
+
+| 方法 | 路徑 | 說明 |
+| --- | --- | --- |
+| GET | `/` | 網頁介面 |
+| GET | `/api/health` | 服務狀態；有啟用中的串流未連線時為 `degraded` |
+| GET | `/api/streams` | 串流清單、狀態、FPS、座標與 ROI |
+| GET | `/api/streams/{stream_id}/mjpeg` | 標註後的即時影像 |
+| GET | `/api/events?limit=50` | 最近事件，由新到舊，`limit` 上限 1000 |
+| WS | `/ws/events` | 即時事件與每秒 FPS 統計 |
+
+WebSocket 訊息以 `type` 區分：
+
+```json
+{"type": "stats", "data": {"streams": [{"stream_id": "cam-01", "status": "connected", "fps": 25.0, "capture_fps": 25.0}]}}
+```
+
+```json
+{
+  "type": "event",
+  "data": {
+    "event_id": "9b9f04a7cbff455aa8267a0a29a75eb1",
+    "stream_id": "cam-01",
+    "timestamp": "2026-12-30T08:12:21.590084Z",
+    "label": "truck",
+    "confidence": 0.9174,
+    "bbox": [748, 460, 1055, 619],
+    "in_roi": true,
+    "zone": "crossing",
+    "location": {"lat": 25.0339, "lng": 121.5645}
+  }
+}
+```
+
+`bbox` 為原始畫面的像素座標 `[x1, y1, x2, y2]`，`timestamp` 為 UTC。Webhook 以 POST 傳送 `data` 的內容。
+
+### 事件規則
+
+- 有設定 ROI 的串流：物件中心點位於 ROI 內（含邊界）才產生事件。
+- 未設定 ROI 的串流：監看整個畫面，事件的 `in_roi` 為 `false`、`zone` 為 `null`。
+- 同一串流、同一區域、同一類別在 `cooldown_seconds` 內只產生一次事件；物件持續停留時，每次冷卻結束會再次通知。
+- Webhook 遇到連線錯誤、429 或 5xx 時最多嘗試 3 次，因此接收端請以 `event_id` 去除重複。
 
 ## 設定
 
@@ -123,6 +152,13 @@ src/capture/synthetic.py     模擬場景
 src/inference/detector.py    ONNX 推論與模擬偵測
 src/inference/labels.py      COCO 類別名稱
 src/inference/visualizer.py  偵測框、ROI 與 FPS 繪製
+src/events/rules.py          ROI 判斷、冷卻與事件格式
+src/events/store.py          事件 Ring Buffer
+src/events/notifier.py       Webhook 推送
+src/api/routes.py            REST、MJPEG 與首頁
+src/api/ws.py                WebSocket 廣播
+src/pipeline.py              串接各模組的處理執行緒
+src/main.py                  FastAPI 進入點與生命週期
 ```
 
 ## 範圍限制
