@@ -80,6 +80,7 @@ uvicorn src.main:app --reload
 | PUT | `/api/streams/{stream_id}/playback` | 控制影片檔播放，內容為 `{"paused": true}`、`{"position_seconds": 12.5}` 或兩者；其他來源回傳 409 |
 | PUT | `/api/streams/{stream_id}/upload?name=clip.mp4` | 上傳 MP4 並立即改播；請求內容即為影片檔，不使用 multipart |
 | PUT | `/api/streams/{stream_id}/source` | 切換影片來源，內容為 `{"source": "default"}` 或 `{"source": "upload"}` |
+| POST / DELETE | `/api/streams/{stream_id}/analysis` | 開始或取消上傳影片的預先分析，進度見 `/api/streams` 的 `source.analysis` |
 | GET | `/api/streams/{stream_id}/mjpeg` | 標註後的即時影像 |
 | GET | `/api/events?limit=50` | 最近事件，由新到舊，`limit` 上限 1000 |
 | WS | `/ws/events` | 即時事件與每秒 FPS 統計 |
@@ -157,7 +158,10 @@ WebSocket 訊息以 `type` 區分：
 
 - 每路串流只保留一支，存放在執行服務的電腦上的 `uploads/`；上傳新的會刪除舊的，重新啟動後仍可從選單選取。
 - 所有觀看者共用同一來源，切換時會一起改變，並從頭播放。
-- 上傳影片一律即時辨識，不會套用原本影片的預先分析檔；拍攝地點未知，座標一律標為示範座標。
+- 釣客分析串流會先即時辨識上傳影片。按「開始預先分析」可在背景分析整支影片，網頁會顯示進度並可取消；完成後自動切換為「預先分析」。
+- 分析期間所有串流暫停即時辨識，避免互搶 CPU，影片仍可播放。所需時間大致與片長成正比，只用 CPU 時約等於或長於片長。
+- 分析檔與該支影片綁在一起，重新啟動後仍可使用，影片被取代時一併刪除。更換模型或規則後，請重新上傳再分析。
+- 上傳影片的拍攝地點未知，座標一律標為示範座標。
 - 長邊超過 `upload_max_side` 的影片會先縮小再辨識；單檔上限為 `uploads.max_size_mb`。
 - `mock_mode: true` 時不開放上傳，因為模擬偵測框與影片內容無關。
 
@@ -238,6 +242,7 @@ src/events/notifier.py       Webhook 推送
 src/api/routes.py            REST、MJPEG 與首頁
 src/api/ws.py                WebSocket 廣播
 src/uploads.py               上傳影片的存放與檢查
+src/analysis_job.py          上傳影片的背景預先分析
 src/pipeline.py              串接各模組的處理執行緒
 src/main.py                  FastAPI 進入點與生命週期
 web/index.html               網頁介面（免打包）

@@ -15,6 +15,7 @@ import cv2
 logger = logging.getLogger(__name__)
 
 VIDEO_SUFFIX = ".mp4"
+ANALYSIS_SUFFIX = ".json.gz"
 META_NAME = "current.json"
 MAX_NAME_LENGTH = 120
 DELETE_ATTEMPTS = 5
@@ -30,6 +31,16 @@ class UploadedVideo:
     id: str
     name: str
     path: Path
+
+    @property
+    def analysis_path(self) -> Path:
+        """這支影片的預先分析檔；與影片同名，因此不會套用到別支影片。"""
+        return self.path.with_name(self.id + ANALYSIS_SUFFIX)
+
+    def remove(self) -> None:
+        """刪除影片與預先分析檔（阻塞呼叫）；兩者都必須已停止使用。"""
+        remove_file(self.path)
+        remove_file(self.analysis_path)
 
 
 class UploadStore:
@@ -78,11 +89,12 @@ class UploadStore:
         return UploadedVideo(video_id, name, self._path(video_id))
 
     def _remove_leftovers(self) -> None:
-        """刪除中斷的上傳與先前刪不掉的舊影片；只處理本類別命名的檔案。"""
-        for path in self._directory.glob(f"*{VIDEO_SUFFIX}"):
-            if _VIDEO_ID.fullmatch(path.stem) and (
-                self.current is None or path != self.current.path
-            ):
+        """刪除中斷的上傳、分析與先前刪不掉的舊檔；只處理本類別命名的檔案。"""
+        kept = {self.current.path, self.current.analysis_path} if self.current else set()
+        for path in self._directory.glob("*"):
+            video_id, _, suffix = path.name.partition(".")
+            ours = f".{suffix}" in (VIDEO_SUFFIX, ANALYSIS_SUFFIX, f"{ANALYSIS_SUFFIX}.tmp")
+            if ours and _VIDEO_ID.fullmatch(video_id) and path not in kept:
                 remove_file(path, attempts=1)
 
 

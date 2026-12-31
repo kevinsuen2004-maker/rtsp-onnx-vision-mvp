@@ -57,6 +57,7 @@
   .upload:hover { border-color: var(--muted); }
   .upload:disabled { color: var(--muted); cursor: default; }
   .upload-error { margin: -4px 0 12px; color: var(--bad); }
+  .analysis-note { margin: -4px 0 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .screen {
     position: relative; display: grid; place-items: center; aspect-ratio: 16 / 9; overflow: hidden;
     background: #000; border: 1px solid var(--line); border-radius: 6px;
@@ -127,11 +128,13 @@
       <select id="picker" aria-label="選擇攝影機"></select>
       <select id="source-picker" aria-label="影片來源" hidden></select>
       <select id="mode-picker" aria-label="辨識方式" hidden></select>
+      <button type="button" class="upload" id="analyze" hidden>開始預先分析</button>
       <button type="button" class="upload" id="upload" hidden>上傳影片</button>
       <input type="file" id="upload-file" accept="video/mp4,.mp4" hidden>
       <span class="state" id="stream-state">讀取中</span>
     </div>
     <p class="upload-error" id="upload-error" role="alert" hidden></p>
+    <p class="analysis-note" id="analysis-note" hidden></p>
     <div class="screen">
       <p id="notice">正在載入影像</p>
       <img id="video" alt="標註偵測框的即時影像" hidden>
@@ -245,6 +248,7 @@ function showLocation(stream) {
 
 function showStats(stats) {
   showSource(stats.source);
+  showAnalysis(stats.source, stats.mode);
   const [text, level] = STATES[stats.status] ?? [stats.status, "warn"];
   const paused = stats.status === "connected" && stats.playback?.paused;
   setState($("stream-state"), paused ? "影片已暫停" : text, paused ? "warn" : level);
@@ -428,8 +432,48 @@ async function refreshLocation(id) {
 function applySource(stream, source) {
   const item = streams.find((entry) => entry.id === stream);
   if (item) item.source = source;
-  if (stream === current) showSource(source);
+  if (stream !== current) return;
+  showSource(source);
+  showAnalysis(source, $("mode-picker").value);
 }
+
+/* 只有正在觀看尚未分析的上傳影片時才能開始；分析中則隨時可以取消。 */
+function showAnalysis({ active, analysis }, mode) {
+  const button = $("analyze");
+  const running = analysis?.state === "running";
+  button.hidden = !running && !(active === "upload" && analysis?.state === "idle");
+  button.dataset.running = running ? "1" : "";
+  button.textContent = running ? "取消分析" : "開始預先分析";
+
+  let text = "";
+  if (running) {
+    const left = analysis.remaining_seconds;
+    text = `正在預先分析上傳影片：${Math.floor(analysis.progress * 100)}%`;
+    if (left != null) text += left < 60 ? "，剩不到 1 分鐘" : `，約剩 ${Math.ceil(left / 60)} 分鐘`;
+    text += mode === "replay" ? "。" : "。期間暫停即時辨識，影片仍可播放。";
+  } else if (active === "upload" && analysis?.error) {
+    text = `${analysis.error}。`;
+  }
+  $("analysis-note").textContent = text;
+  $("analysis-note").hidden = !text;
+}
+
+$("analyze").addEventListener("click", async (event) => {
+  const button = event.target;
+  const stream = current;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/streams/${encodeURIComponent(stream)}/analysis`, {
+      method: button.dataset.running ? "DELETE" : "POST",
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    applySource(stream, await response.json());
+  } catch (error) {
+    console.error(error);           // 由下一次統計訊息還原為實際狀態
+  } finally {
+    button.disabled = false;
+  }
+});
 
 function showUploadError(text) {
   $("upload-error").textContent = text;
@@ -526,7 +570,10 @@ function addEvent(event, isNew) {
   time.title = date.toLocaleString("zh-TW", { hour12: false });
   const stream = streams.find((entry) => entry.id === event.stream_id);
   const place = cell("span", stream?.name ?? event.stream_id);
-  if (event.source_name) place.append(`，${event.source_name}`);
+  // 可上傳影片的串流一律標示來源，才分得出事件來自範例影片或上傳影片
+  const source = event.source_name
+    ?? (stream?.source.max_upload_mb == null ? "" : DEFAULT_SOURCES[stream.source.default_type]);
+  if (source) place.append(`，${source}`);
   if (event.zone) place.append("，", cell("span", event.zone, "zone"));
   item.append(
     cell("strong", LABELS[event.label] ?? event.label),

@@ -61,12 +61,22 @@ class UploadInfo(BaseModel):
     name: str
 
 
+class AnalysisInfo(BaseModel):
+    """上傳影片的預先分析狀態。"""
+
+    state: Literal["idle", "running", "done"]
+    progress: float | None            # 0.0-1.0，只有執行中才有
+    remaining_seconds: int | None     # 依目前速度估計
+    error: str | None
+
+
 class SourceInfo(BaseModel):
     """影片來源；default 為設定檔中的來源，upload 為上傳影片。"""
 
     active: Literal["default", "upload"]
     default_type: Literal["mock", "file", "network"]
     upload: UploadInfo | None
+    analysis: AnalysisInfo | None  # 沒有上傳影片或不是釣客分析串流時為 None
     max_upload_mb: int | None  # None 代表此串流不開放上傳
 
 
@@ -272,6 +282,25 @@ async def set_source(stream_id: str, body: SourceRequest, pipeline: PipelineDep)
         await pipeline.select_source(stream_id, body.source == "upload")
     except ValueError as error:
         raise HTTPException(409, str(error)) from error
+    return SourceInfo(**pipeline.source_stats(stream_id))
+
+
+@router.post("/api/streams/{stream_id}/analysis", status_code=202)
+async def start_analysis(stream_id: str, pipeline: PipelineDep) -> SourceInfo:
+    """在背景預先分析上傳影片；期間暫停即時辨識，完成後自動切換為預先分析。"""
+    _get_worker(pipeline, stream_id)
+    try:
+        pipeline.start_analysis(stream_id)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+    return SourceInfo(**pipeline.source_stats(stream_id))
+
+
+@router.delete("/api/streams/{stream_id}/analysis")
+async def cancel_analysis(stream_id: str, pipeline: PipelineDep) -> SourceInfo:
+    """取消執行中的預先分析，恢復即時辨識。"""
+    _get_worker(pipeline, stream_id)
+    await pipeline.cancel_analysis(stream_id)
     return SourceInfo(**pipeline.source_stats(stream_id))
 
 

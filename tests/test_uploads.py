@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -13,12 +14,15 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from src import analysis_job, uploads
 from src import pipeline as pipeline_module
-from src import uploads
+from src.angler import AnglerDetector, load_analysis
+from src.capture import Frame
 from src.capture.rtsp_reader import limit_size
-from src.config import AppConfig
+from src.config import AnglerConfig, AppConfig, StreamConfig
 from src.inference import Detection
 from src.main import create_app
+from src.pipeline import AnglerStage, Pipeline
 from src.uploads import META_NAME, UploadStore, clean_name, remove_file
 
 URL = "/api/streams/pier"
@@ -85,7 +89,8 @@ def test_upload_plays_immediately_and_can_switch_back(
 ) -> None:
     before = client.get("/api/streams").json()[0]
     assert before["source"] == {
-        "active": "default", "default_type": "file", "upload": None, "max_upload_mb": 1,
+        "active": "default", "default_type": "file", "upload": None, "analysis": None,
+        "max_upload_mb": 1,
     }
     response = upload(client, make_video(tmp_path / "new.mp4", 50))
     assert response.status_code == 200
@@ -202,3 +207,133 @@ def test_locked_file_is_retried_then_left_for_next_start(
     assert path.exists()
     remove_file(path)
     assert not path.exists()
+
+
+def analysis_files(config: AppConfig) -> list[str]:
+    return [path.name for path in (config.uploads.dir / "pier").glob("*.json.gz*")]
+
+
+def analysis_is(state: str) -> Callable[[dict[str, Any]], bool]:
+    return lambda info: info["source"]["analysis"]["state"] == state
+
+
+@pytest.fixture
+def gate(monkeypatch: pytest.MonkeyPatch) -> Iterator[threading.Event]:
+    """讓分析停在第一次偵測，直到測試放行。"""
+    event = threading.Event()
+    detect = AnglerDetector.detect
+
+    def slow(self: AnglerDetector, *args: Any, **kwargs: Any) -> Any:
+        if not threading.current_thread().name.startswith("angler-"):  # 不影響即時辨識
+            event.wait(5)
+        return detect(self, *args, **kwargs)
+
+    monkeypatch.setattr(AnglerDetector, "detect", slow)
+    yield event
+    event.set()
+
+
+def test_analysis_enables_replay_for_that_video_only(
+    client: TestClient, config: AppConfig, tmp_path: Path
+) -> None:
+    assert client.post(f"{URL}/analysis").status_code == 409  # 還沒有上傳影片
+    upload(client, make_video(tmp_path / "a.mp4", 30, (1600, 900)))
+    assert client.get("/api/streams").json()[0]["modes"] == ["live"]
+    assert client.post(f"{URL}/analysis").status_code == 202
+
+    info = wait_for(client, lambda i: i["mode"] == "replay")
+    assert info["modes"] == ["live", "replay"]
+    assert info["source"]["analysis"]["state"] == "done"
+    assert client.post(f"{URL}/analysis").status_code == 409  # 已分析過
+    video = stored(config)[0]
+    assert len(load_analysis(video.with_name(video.stem + ".json.gz"), video).frames) == 30
+
+    client.put(f"{URL}/source", json={"source": "default"})
+    assert client.get("/api/streams").json()[0]["modes"] == ["live"]
+    client.put(f"{URL}/source", json={"source": "upload"})
+    assert client.get("/api/streams").json()[0]["mode"] == "replay"
+
+    upload(client, make_video(tmp_path / "b.mp4", 10))
+    info = client.get("/api/streams").json()[0]
+    assert (info["modes"], info["source"]["analysis"]["state"]) == (["live"], "idle")
+    assert analysis_files(config) == []
+
+
+def test_analysis_suspends_live_detection_and_can_be_cancelled(
+    client: TestClient, config: AppConfig, tmp_path: Path, gate: threading.Event
+) -> None:
+    upload(client, make_video(tmp_path / "a.mp4", 30))
+    client.post(f"{URL}/analysis")
+    assert client.post(f"{URL}/analysis").status_code == 409
+    pipeline: Pipeline = client.app.state.pipeline  # type: ignore[attr-defined]
+    assert pipeline.analyzing
+    threading.Timer(0.2, gate.set).start()
+    response = client.delete(f"{URL}/analysis").json()
+    assert response["analysis"]["state"] == "idle"
+    assert not pipeline.analyzing
+    assert analysis_files(config) == []
+    assert client.post(f"{URL}/analysis").status_code == 202
+    wait_for(client, analysis_is("done"))
+
+
+def test_replacing_video_cancels_its_analysis(
+    client: TestClient, config: AppConfig, tmp_path: Path, gate: threading.Event
+) -> None:
+    upload(client, make_video(tmp_path / "a.mp4", 30))
+    client.post(f"{URL}/analysis")
+    threading.Timer(0.2, gate.set).start()
+    source = upload(client, make_video(tmp_path / "b.mp4", 10), "b.mp4").json()
+    assert (source["upload"]["name"], source["analysis"]["state"]) == ("b.mp4", "idle")
+    assert len(stored(config)) == 1 and analysis_files(config) == []
+
+
+def test_analysis_survives_restart_and_corrupt_file_is_dropped(
+    config: AppConfig, tmp_path: Path
+) -> None:
+    with TestClient(create_app(config)) as client:
+        upload(client, make_video(tmp_path / "a.mp4", 10))
+        client.post(f"{URL}/analysis")
+        wait_for(client, analysis_is("done"))
+    folder = config.uploads.dir / "pier"
+    (folder / f"{'0' * 32}.json.gz.tmp").write_bytes(b"partial")
+    with TestClient(create_app(config)) as client:
+        assert len(analysis_files(config)) == 1
+        client.put(f"{URL}/source", json={"source": "upload"})
+        assert client.get("/api/streams").json()[0]["mode"] == "replay"
+        client.put(f"{URL}/source", json={"source": "default"})
+        (folder / analysis_files(config)[0]).write_bytes(b"broken")
+        client.put(f"{URL}/source", json={"source": "upload"})
+        info = client.get("/api/streams").json()[0]
+        assert (info["mode"], info["source"]["analysis"]["state"]) == ("live", "idle")
+
+
+def test_failed_analysis_is_reported(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(analysis_job, "analyze_video", fail)
+    upload(client, make_video(tmp_path / "a.mp4", 10))
+    client.post(f"{URL}/analysis")
+    info = wait_for(client, lambda i: i["source"]["analysis"]["error"] is not None)
+    assert (info["mode"], info["source"]["analysis"]["state"]) == ("live", "idle")
+
+
+def test_suspended_stage_returns_no_boxes() -> None:
+    config = AnglerConfig.model_validate({"rod_model": {"mock_mode": False}})
+    stream = StreamConfig.model_validate(
+        {"id": "x", "url": "mock://demo", "location": {"lat": 0, "lng": 0}, "angler": {}}
+    )
+    suspended = [False]
+    stage = AnglerStage(stream, None, config, lambda: suspended[0])  # type: ignore[arg-type]
+    calls: list[int] = []
+    stage.live.process = lambda *_a: calls.append(1)  # type: ignore[method-assign,assignment]
+    frame = Frame(np.zeros((48, 64, 3), np.uint8), 0.0, 1)
+    stage.process(frame)
+    suspended[0] = True
+    view, mode = stage.process(frame)
+    assert (view.people, mode, len(calls)) == ([], "live", 1)
+    suspended[0] = False
+    stage.process(frame)
+    assert len(calls) == 2

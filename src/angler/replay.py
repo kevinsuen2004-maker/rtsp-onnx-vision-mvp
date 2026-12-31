@@ -14,10 +14,15 @@ import cv2
 from src.angler.detector import AnglerDetector
 from src.angler.tracker import AnglerTracker
 from src.angler.types import ANGLER_LABEL, AnglerView, Line
+from src.capture.rtsp_reader import limit_size
 from src.config import AnglerConfig
 from src.inference.detector import Detection
 
 FORMAT_VERSION = 1
+
+
+class AnalysisCancelled(Exception):
+    """分析在完成前被取消。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,8 +70,15 @@ def analyze_video(
     detector: AnglerDetector,
     config: AnglerConfig,
     on_progress: Callable[[int, int], None] = lambda done, total: None,
+    *,
+    max_side: int | None = None,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> Analysis:
-    """逐格分析影片；每隔 ``detect_interval_seconds`` 偵測一次，其餘以光流追蹤。"""
+    """逐格分析影片；每隔 ``detect_interval_seconds`` 偵測一次，其餘以光流追蹤。
+
+    ``max_side`` 必須與播放時的縮小上限相同，結果座標才會對齊畫面。
+    ``should_stop`` 回傳 True 時拋出 AnalysisCancelled。
+    """
     info = VideoInfo.read(path)
     fps = info.fps if 1.0 <= info.fps <= 240.0 else 25.0
     step = max(1, round(fps * config.detect_interval_seconds))
@@ -76,9 +88,12 @@ def analyze_video(
     try:
         total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         while True:
+            if should_stop():
+                raise AnalysisCancelled
             ok, image = capture.read()
             if not ok:
                 break
+            image = limit_size(image, max_side)
             index = len(frames)
             tracker.advance(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), index / fps)
             if index % step == 0:
