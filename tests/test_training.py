@@ -24,7 +24,7 @@ from src.training import check as check_module
 from src.training import models as models_module
 from src.training import proposals
 from src.training.check import CheckResult, ModelChecker
-from src.training.scenes import LabelBox, Scene, SceneFrame, SceneStore
+from src.training.scenes import FrameLabels, LabelBox, Scene, SceneFrame, SceneStore
 
 CLASSES = ["person", "fishing_rod"]
 PERSON = Detection("person", 0.9, (10, 10, 20, 20))
@@ -242,6 +242,22 @@ def test_previous_labels_can_be_imported_and_merged(client: TestClient, config: 
     assert scene is not None and [f.time for f in scene.frames] == [0.0, 1.0, 2.0]
     assert scene.frames[0].boxes[0].c == 0  # 依類別名稱對應，不依賴原本的順序
     assert scene.frames[0].boxes[0].x1 == 24
+
+
+def test_import_replaces_unfinished_frames_only(client: TestClient, config: AppConfig) -> None:
+    client.post("/api/training/prepare", json={"stream_id": "pier"})
+    total = finish_job(client)["scenes"][0]["total"]
+    store = SceneStore(config.training.scenes_dir)
+    before = store.get("pier")
+    assert before is not None
+    finished, unfinished = before.frames[:2]
+    store.save_labels("pier", {finished.file: FrameLabels(done=True, boxes=[])})
+    assert import_zip(client, dataset_zip([finished.time, unfinished.time])).status_code == 200
+    after = store.get("pier")
+    assert after is not None and len(after.frames) == total
+    assert after.frames[0].done and after.frames[0].boxes == []   # 已完成的保留
+    assert after.frames[1].done and after.frames[1].boxes[0].x1 == 24
+    assert not after.frames[2].done
 
 
 def test_validation_frames_near_flagged_ones_are_not_used(tmp_path: Path) -> None:

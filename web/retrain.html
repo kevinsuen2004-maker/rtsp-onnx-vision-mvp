@@ -230,8 +230,13 @@ function sceneItem(scene) {
   item.append(make("p", text, "muted"));
   if (!scene.val) item.append(make("p", "沒有驗證畫面，無法評估這個場景的成績。影片太短或標記太密集時會這樣。", "warn"));
   if (scene.total > scene.waiting) {
-    const label = make("a", scene.done < scene.total ? "開始標註" : "查看標註", "button main");
+    const drawing = scene.waiting && status.job?.running && status.job.kind === "prepare";
+    const label = make("a", drawing ? `還有 ${scene.waiting} 張正在畫框，請稍候` : scene.done < scene.total ? "開始標註" : "查看標註", "button main");
     label.href = `/label/${encodeURIComponent(scene.id)}`;
+    if (drawing) {                 // 太早打開只會看到前幾張
+      label.setAttribute("aria-disabled", "true");
+      label.tabIndex = -1;
+    }
     row.append(label);
   }
   const remove = make("button", "刪除");

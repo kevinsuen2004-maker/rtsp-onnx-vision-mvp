@@ -241,7 +241,10 @@ class SceneStore:
         return written
 
     def import_dataset(self, package: zipfile.ZipFile, classes: list[str]) -> Scene:
-        """匯入單檔標註工具匯出的訓練包；已有同一張畫面時保留現有的標註。"""
+        """匯入單檔標註工具匯出的訓練包；已完成的標註會保留。
+
+        同一張畫面還沒完成時，以匯入的標註取代，因此先準備畫面再匯入也不會遺失修正。
+        """
         try:
             info = read_json(package, "dataset.json")
             name, source = str(info["name"]), str(info["source"])
@@ -254,9 +257,20 @@ class SceneStore:
             raise ValueError("訓練包的內容不完整") from error
         with self._lock:
             scene = self.open(name if Path(name).suffix else f"{name}.mp4", classes, None)
-            known = [frame.time for frame in scene.frames]
+            known = list(scene.frames)
             for frame, data in frames:
-                if any(abs(frame.time - time) < SAME_FRAME_SECONDS for time in known):
+                same = min(
+                    (f for f in known if abs(f.time - frame.time) < SAME_FRAME_SECONDS),
+                    key=lambda f: abs(f.time - frame.time), default=None,
+                )
+                if same is not None:
+                    if not same.done:
+                        self._write_image(scene.id, same.file, data)  # 框要對應匯入的畫面
+                        same.width, same.height = frame.width, frame.height
+                        same.boxes = same.initial = frame.boxes
+                        same.done = same.ready = True
+                        if not same.flagged:
+                            same.split = frame.split
                     continue
                 frame.file = f"{scene.id}_{frame.time:07.2f}".replace(".", "-")
                 self._write_image(scene.id, frame.file, data)

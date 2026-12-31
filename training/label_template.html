@@ -178,7 +178,8 @@ function draw() {
 
 function render() {
   const done = state.filter((s) => s.done).length;
-  $("progress").textContent = `已完成 ${done} / ${state.length} 張`;
+  $("progress").textContent = `已完成 ${done} / ${state.length} 張`
+    + (DATA.waiting ? `（開啟時另有 ${DATA.waiting} 張還在畫框，完成後重新整理就會出現）` : "");
   $("list").replaceChildren(...state.map((s, i) => {
     const button = document.createElement("button");
     const time = document.createElement("span"), mark = document.createElement("span");

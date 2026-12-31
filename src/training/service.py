@@ -187,6 +187,7 @@ class TrainingService:
             "id": scene.id, "name": scene.source, "source": scene.source,
             "classes": scene.classes,
             "labels": [DISPLAY_NAMES.get(name, name) for name in scene.classes],
+            "waiting": len(scene.frames) - len(frames),
             "save_url": f"/api/training/scenes/{scene.id}/labels",
             "frames": [
                 {
