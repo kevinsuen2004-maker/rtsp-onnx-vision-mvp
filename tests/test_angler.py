@@ -11,7 +11,7 @@ import pytest
 
 from src.angler import AnglerDetector, AnglerTracker, AnglerView, LiveAngler
 from src.angler import detector as detector_module
-from src.angler.detector import select_tiles
+from src.angler.detector import match_tracks, select_tiles
 from src.angler.geometry import WaterMap, gap, overlap
 from src.angler.live import move_findings, sample_frames
 from src.angler.replay import Analysis, VideoInfo, analyze_video, load_analysis, save_analysis
@@ -94,6 +94,10 @@ def test_scene_without_water_disables_water_rule() -> None:
 def test_tiles_stay_inside_frame_and_are_unique() -> None:
     tiles = select_tiles(WIDTH, HEIGHT, 192, [(0, 0, 10, 10), (5, 5, 12, 12), (630, 470, 640, 480)])
     assert tiles == [(0, 0), (WIDTH - 192, HEIGHT - 192)]
+    # 相距 100 像素的兩人可放進同一個區塊，且區塊需涵蓋人物周圍
+    (left, top), = select_tiles(WIDTH, HEIGHT, 192, [(200, 200, 220, 220), (300, 200, 320, 220)])
+    assert left <= 176 and left + 192 >= 344 and top <= 176 and top + 192 >= 244
+    assert len(select_tiles(WIDTH, HEIGHT, 192, [(100, 100, 500, 400)])) == 1  # 比區塊大也會結束
     assert select_tiles(100, 80, 192, [(0, 0, 5, 5)]) == [(0, 0)]
 
 
@@ -112,7 +116,26 @@ def test_detector_searches_rods_only_near_waterside_people(monkeypatch: pytest.M
 def test_low_confidence_person_only_refreshes_known_track() -> None:
     detector = AnglerDetector(FakeDetector(person(PERSON, 0.2)), FakeDetector(), make_config())
     assert detector.detect(make_scene()).people == []
-    assert len(detector.detect(make_scene(), known=[PERSON]).people) == 1
+    assert len(detector.detect(make_scene(), known={7: PERSON}).people) == 1
+
+
+def test_overlapping_detections_of_same_person_are_merged() -> None:
+    people = FakeDetector(person(PERSON, 0.9), person((302, 252, 330, 280), 0.5))
+    found = AnglerDetector(people, FakeDetector(), make_config()).detect(make_scene()).people
+    assert [item.box for item in found] == [PERSON]
+
+
+def test_tracks_are_matched_one_to_one_by_best_overlap() -> None:
+    known = {1: (0, 0, 20, 20), 2: (12, 0, 32, 20), 3: (200, 200, 220, 220)}
+    boxes = [(10, 0, 30, 20), (1, 0, 21, 20), (100, 100, 120, 120)]
+    assert match_tracks(boxes, known) == [2, 1, None]
+
+
+def test_rods_are_skipped_when_only_people_are_requested() -> None:
+    rods = FakeDetector()
+    detector = AnglerDetector(FakeDetector(person(PERSON)), rods, make_config())
+    assert detector.detect(make_scene(), with_rods=False).rods is None
+    assert rods.shapes == []
 
 
 def test_size_filter_and_water_remove_false_people() -> None:
@@ -158,10 +181,10 @@ def test_tracks_follow_motion_and_keep_angler_state() -> None:
     tracker.merge(Findings([Person(PERSON, 0.9)], [rod()]), 0)
     for index in range(1, 6):
         tracker.advance(gray(make_scene(index * 3)), index / 30)
-    assert tracker.boxes[0] == pytest.approx((315, 250, 339, 274), abs=1)
+    assert tracker.boxes[1] == pytest.approx((315, 250, 339, 274), abs=1)
     assert tracker.rods[0] == pytest.approx((341, 255, 365, 290), abs=1.5)
 
-    tracker.merge(Findings([Person((316, 251, 338, 273), 0.7)]), 0.2)
+    tracker.merge(Findings([Person((316, 251, 338, 273), 0.7, track_id=1)]), 0.2)
     assert len(tracker.tracks) == 1
     assert tracker.view().anglers[0].confidence == 0.7
 
@@ -177,6 +200,38 @@ def test_angler_state_ends_after_leaving_rod() -> None:
     assert tracker.angler_boxes
     tracker.advance(frame, 1.7)
     assert not tracker.angler_boxes and tracker.boxes
+
+
+def test_drifted_box_does_not_remain_after_slow_detection() -> None:
+    """追蹤框滑開後，新偵測應取代它，而不是在原地留下殘留框。"""
+    tracker = AnglerTracker(pair_distance=12)
+    tracker.merge(Findings([Person(PERSON, 0.9)], [rod()]), 0)
+    moved = (380, 250, 404, 274)  # 與目前的追蹤框完全不重疊
+    tracker.merge(Findings([Person(moved, 0.8, track_id=1)]), 1.5)
+    view = tracker.view()
+    assert view.people == []
+    assert [item.bbox for item in view.anglers] == [moved]
+
+
+def test_missed_person_is_hidden_and_recovers_angler_state() -> None:
+    tracker = AnglerTracker(pair_distance=12)
+    tracker.merge(Findings([Person(PERSON, 0.9)], [rod()]), 0)
+    tracker.merge(Findings([]), 1)
+    assert tracker.view().people == tracker.view().anglers == []
+    assert tracker.rods  # 這次沒有檢查釣竿，保留先前結果
+
+    tracker.merge(Findings([Person(PERSON, 0.6, track_id=1)]), 2)
+    assert [item.bbox for item in tracker.view().anglers] == [PERSON]
+
+
+def test_missed_person_stays_visible_only_while_looking_the_same() -> None:
+    frame = gray(make_scene())
+    tracker = AnglerTracker(pair_distance=12)
+    tracker.advance(frame, 0)
+    tracker.merge(Findings([Person(PERSON, 0.9), Person((100, 100, 130, 130), 0.9)]), 0)
+    tracker.tracks[1].box = (200, 100, 230, 130)  # 第二框滑到別處
+    tracker.merge(Findings([]), 1)
+    assert [item.bbox for item in tracker.view().people] == [PERSON]
 
 
 def test_person_not_seen_again_is_removed() -> None:

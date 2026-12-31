@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 
 from src.angler.geometry import diagonal, gap, overlap, shift
@@ -11,6 +12,9 @@ from src.angler.types import AnglerView, Box, Findings, Line, Track, make_view
 LOST_SECONDS = 3.0        # 超過此時間未再偵測到就移除
 SEPARATE_SECONDS = 1.5    # 與釣竿持續分離超過此時間就取消釣客標記
 SAME_PERSON_OVERLAP = 0.5
+SAME_LOOK = 0.8           # 外觀相似度（0-1）達到此值，視為仍是同一人
+PATCH_MARGIN = 4          # 比對外觀時允許的位移（像素）
+MIN_PATCH_SIZE = 6
 
 
 class AnglerTracker:
@@ -19,18 +23,19 @@ class AnglerTracker:
     def __init__(self, pair_distance: float) -> None:
         self._pair_distance = pair_distance
         self._previous: np.ndarray | None = None
+        self._next_id = 1
         self.tracks: list[Track] = []
         self.rods: list[Line] = []
 
     @property
-    def boxes(self) -> list[Box]:
-        """所有追蹤中的人物框。"""
-        return [track.box for track in self.tracks]
+    def boxes(self) -> dict[int, Box]:
+        """所有追蹤中的人物框，以追蹤編號為鍵。"""
+        return {track.id: track.box for track in self.tracks}
 
     @property
     def angler_boxes(self) -> list[Box]:
         """已標為釣客的人物框。"""
-        return [track.box for track in self.tracks if track.angler]
+        return [track.box for track in self.tracks if track.angler and not track.hidden]
 
     def view(self) -> AnglerView:
         """目前要呈現的狀態。"""
@@ -41,13 +46,11 @@ class AnglerTracker:
         previous, self._previous = self._previous, gray
         if previous is None:
             return
-        matrix = None
-        if self.rods or any(track.angler for track in self.tracks):
-            matrix = camera_motion(previous, gray)
+        matrix = camera_motion(previous, gray) if self.tracks or self.rods else None
         self.rods = [warp_line(line, matrix) for line in self.rods] if matrix is not None else []
 
         kept: list[Track] = []
-        for track, moved in zip(self.tracks, track_boxes(previous, gray, self.boxes)):
+        for track, moved in zip(self.tracks, track_boxes(previous, gray, list(self.boxes.values()))):
             if moved is None or now - track.last_seen > LOST_SECONDS:
                 continue
             track.box = shift(track.box, *moved)
@@ -56,26 +59,72 @@ class AnglerTracker:
         self.tracks = kept
 
     def merge(self, findings: Findings, now: float) -> None:
-        """以新的偵測結果更新追蹤，並將釣竿配對給最近的人。"""
-        for person in findings.people:
-            matches = [t for t in self.tracks if overlap(t.box, person.box) >= SAME_PERSON_OVERLAP]
-            best = max(matches, key=lambda t: overlap(t.box, person.box), default=None)
-            current = Track(person.box, person.confidence, now, person.near_water)
-            if best is not None:
-                current.angler = best.angler
-                current.rod_box = best.rod_box
-                current.apart_since = best.apart_since
-            self.tracks = [t for t in self.tracks if not any(t is m for m in matches)] + [current]
+        """以新的偵測結果更新追蹤，並將釣竿配對給最近的人。
 
+        偵測較慢時，追蹤框可能已經從人身上滑開，因此優先採用偵測當下那張畫面的
+        配對；偵測沒有找到的追蹤先隱藏，短時間內再次找到時
+        會恢復，並保留釣客標記。
+        """
+        by_id = {track.id: track for track in self.tracks}
+        updated: list[Track] = []
+        for person in findings.people:
+            previous = by_id.get(person.track_id) if person.track_id is not None else None
+            current = Track(
+                person.box, person.confidence, now, self._next_id, near_water=person.near_water,
+                patch=self._crop(person.box),
+            )
+            if previous is None:
+                self._next_id += 1
+            else:
+                current.id = previous.id
+                current.angler = previous.angler
+                current.rod_box = previous.rod_box
+                current.apart_since = previous.apart_since
+            updated.append(current)
+        seen = {track.id for track in updated}
+        for track in self.tracks:
+            if track.id in seen:
+                continue
+            if any(overlap(track.box, other.box) >= SAME_PERSON_OVERLAP for other in updated):
+                continue
+            # 坐著不動的人偶爾會漏偵測；外觀沒變就繼續顯示，滑到地面的框則會隱藏
+            track.hidden = not self._looks_same(track)
+            updated.append(track)
+        self.tracks = updated
+
+        if findings.rods is None:  # 這次沒有檢查釣竿，沿用先前的結果
+            return
         self.rods = [rod.line for rod in findings.rods]
+        visible = [track for track in self.tracks if not track.hidden]
         for rod in findings.rods:
-            nearest = min(self.tracks, key=lambda t: gap(t.box, rod.box), default=None)
+            nearest = min(visible, key=lambda t: gap(t.box, rod.box), default=None)
             if nearest is None or gap(nearest.box, rod.box) > self._pair_distance:
                 continue
             if rod.near_water and nearest.near_water:
                 nearest.angler = True
                 nearest.rod_box = rod.box
                 nearest.apart_since = None
+
+
+    def _crop(self, box: Box, margin: int = 0) -> np.ndarray | None:
+        """裁切目前畫面；超出畫面或太小時為 None。"""
+        if self._previous is None:
+            return None
+        x1, y1, x2, y2 = (round(v) for v in box)
+        left, top = max(0, x1 - margin), max(0, y1 - margin)
+        patch = self._previous[top:max(0, y2 + margin), left:max(0, x2 + margin)]
+        return patch.copy() if min(patch.shape) >= MIN_PATCH_SIZE else None
+
+    def _looks_same(self, track: Track) -> bool:
+        """目前框內是否仍是上次偵測到的人。"""
+        area = self._crop(track.box, PATCH_MARGIN)
+        patch = track.patch
+        if area is None or patch is None:
+            return False
+        if area.shape[0] < patch.shape[0] or area.shape[1] < patch.shape[1]:
+            return False
+        scores = cv2.matchTemplate(area, patch, cv2.TM_CCOEFF_NORMED)
+        return float(scores.max()) >= SAME_LOOK
 
 
 def _check_separation(track: Track, matrix: np.ndarray | None, now: float) -> None:

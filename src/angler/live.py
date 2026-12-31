@@ -20,7 +20,7 @@ from src.config import AnglerConfig
 
 logger = logging.getLogger(__name__)
 
-MAX_HOPS = 6          # 補上偵測期間的移動時，最多經過幾張中間畫面
+MAX_HOPS = 12         # 補上偵測期間的移動時，最多經過幾步；步距太大會跟丟走動的人
 MAX_PENDING = 90      # 偵測期間最多保留的灰階畫面
 
 
@@ -29,8 +29,9 @@ class _Job:
     generation: int
     image: np.ndarray
     gray: np.ndarray
-    known: list[Box]
+    known: dict[int, Box]
     anglers: list[Box]
+    with_rods: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +52,7 @@ class LiveAngler:
         self._last_position: int | None = None
         self._shape: tuple[int, ...] | None = None
         self._last_submit = float("-inf")
+        self._submitted = 0
 
         self._changed = threading.Condition()  # 保護以下與背景執行緒共用的狀態
         self._job: _Job | None = None
@@ -84,6 +86,7 @@ class LiveAngler:
         self._tracker = AnglerTracker(self._config.pair_distance_px)
         self._last_position = None
         self._last_submit = float("-inf")
+        self._submitted = 0
         with self._changed:
             self._result = None
             self._pending.clear()
@@ -125,8 +128,10 @@ class LiveAngler:
             if self._busy or self._result is not None:
                 return
             self._job = _Job(
-                self._generation, image, gray, self._tracker.boxes, self._tracker.angler_boxes
+                self._generation, image, gray, self._tracker.boxes, self._tracker.angler_boxes,
+                with_rods=self._submitted % self._config.live_rod_every == 0,
             )
+            self._submitted += 1
             self._busy = True
             self._pending.clear()
             self._changed.notify_all()
@@ -153,7 +158,7 @@ class LiveAngler:
     def _execute(self, job: _Job) -> _Result:
         """偵測後，把結果移動到偵測期間最新的畫面。"""
         started = time.perf_counter()
-        findings = self._detector.detect(job.image, job.known, job.anglers)
+        findings = self._detector.detect(job.image, job.known, job.anglers, job.with_rods)
         self._detect_seconds = time.perf_counter() - started
         with self._changed:
             frames = [job.gray, *self._pending]
@@ -185,7 +190,7 @@ def move_findings(findings: Findings, frames: list[np.ndarray]) -> Findings:
             else:
                 moved.append(person)
         people = moved
-        if matrix is not None:
+        if matrix is not None and rods:
             rods = [
                 replace(rod, box=warp_box(rod.box, matrix), line=warp_line(rod.line, matrix))
                 for rod in rods

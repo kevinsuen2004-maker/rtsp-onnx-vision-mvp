@@ -11,6 +11,7 @@ from src.angler.types import Box
 
 MIN_POINTS = 4
 MIN_CAMERA_POINTS = 8
+CAMERA_SCALE = 0.5  # 鏡頭移動以縮小的畫面估計，速度約為原本的三倍
 
 
 def track_boxes(
@@ -50,6 +51,10 @@ def track_boxes(
 
 def camera_motion(previous: np.ndarray, current: np.ndarray) -> np.ndarray | None:
     """估計鏡頭移動的 2x3 仿射矩陣；畫面特徵不足時為 None。"""
+    previous, current = (
+        cv2.resize(image, None, fx=CAMERA_SCALE, fy=CAMERA_SCALE, interpolation=cv2.INTER_AREA)
+        for image in (previous, current)
+    )
     points = cv2.goodFeaturesToTrack(previous, 250, 0.01, 8)
     if points is None:
         return None
@@ -58,9 +63,11 @@ def camera_motion(previous: np.ndarray, current: np.ndarray) -> np.ndarray | Non
     if valid.sum() < MIN_CAMERA_POINTS:
         return None
     matrix, _ = cv2.estimateAffinePartial2D(
-        points[valid], moved[valid], ransacReprojThreshold=2
+        points[valid], moved[valid], ransacReprojThreshold=1
     )
-    return matrix
+    if matrix is None:
+        return None
+    return np.asarray(matrix, dtype=np.float64) * [1, 1, 1 / CAMERA_SCALE]
 
 
 def warp_box(box: Box, matrix: np.ndarray) -> Box:

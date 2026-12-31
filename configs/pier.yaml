@@ -27,6 +27,7 @@ angler:
     mock_mode: false
   new_person_conf: 0.35         # 新出現的人物需達到的信心值；調高可減少誤框
   detect_interval_seconds: 1.0  # 偵測間隔；CPU 較慢時會自動拉長
+  live_rod_every: 2             # 即時模式每 2 次偵測檢查 1 次釣竿，讓人物框更新較快
   tile_size: 192                # 釣竿區塊邊長（原始像素）
   size_filter: 2.0              # 剔除大小偏離中位數超過此倍數的人物，0 為關閉
   water_near_px: 120            # 人與釣竿都在水邊此距離內才算釣客，0 為關閉

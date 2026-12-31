@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import statistics
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import cv2
 import numpy as np
@@ -20,7 +20,9 @@ from src.inference.detector import Detector, nms
 
 MIN_PEOPLE_FOR_SIZE_FILTER = 5  # 人數太少時中位數不可靠
 SAME_PERSON_OVERLAP = 0.5
+MATCH_OVERLAP = 0.3  # 追蹤框可能稍微偏移，配對時放寬
 MIN_ROD_LENGTH = 5
+TILE_MARGIN = 24  # 人物周圍需一併檢查釣竿的範圍（像素）
 
 
 class AnglerDetector:
@@ -32,21 +34,32 @@ class AnglerDetector:
         self._config = config
 
     def detect(
-        self, image: np.ndarray, known: Sequence[Box] = (), anglers: Sequence[Box] = ()
+        self,
+        image: np.ndarray,
+        known: Mapping[int, Box] | None = None,
+        anglers: Sequence[Box] = (),
+        with_rods: bool = True,
     ) -> Findings:
         """偵測一張 BGR 畫面。
 
         Args:
             image: 原始畫面。
-            known: 追蹤中的人物框；與其重疊的低信心偵測仍會保留，用來更新位置。
+            known: 這張畫面上追蹤中的人物框，以追蹤編號為鍵；與其重疊的低信心偵測仍會
+                保留，用來更新位置。
             anglers: 已標為釣客的框，附近一定會檢查釣竿。
+            with_rods: 是否檢查釣竿；只更新人物時較快。
         """
         water = WaterMap(image)
         limit = self._config.water_near_px
+        known = known or {}
+        found = self._find_people(image, water, list(known.values()))
+        matches = match_tracks([box for box, _ in found], known)
         people = [
-            Person(box, score, water.is_near(box, limit))
-            for box, score in self._find_people(image, water, known)
+            Person(box, score, water.is_near(box, limit), track_id)
+            for (box, score), track_id in zip(found, matches)
         ]
+        if not with_rods:
+            return Findings(people)
         targets = [person.box for person in people if person.near_water]
         targets += [box for box in anglers if water.is_near(box, limit)]
         rods = [
@@ -75,7 +88,11 @@ class AnglerDetector:
                 (box, score) for box, score in found
                 if median / ratio <= diagonal(box) <= median * ratio
             ]
-        return found
+        kept: list[tuple[Box, float]] = []
+        for box, score in found:  # 已依信心由高到低排列，同一人只保留一框
+            if all(overlap(box, other) < SAME_PERSON_OVERLAP for other, _ in kept):
+                kept.append((box, score))
+        return kept
 
     def _find_rods(self, image: np.ndarray, targets: Sequence[Box]) -> list[tuple[Box, Line]]:
         size = self._config.tile_size
@@ -93,21 +110,72 @@ class AnglerDetector:
         return [(box, line) for box, line in rods if line is not None]
 
 
+def match_tracks(boxes: Sequence[Box], known: Mapping[int, Box]) -> list[int | None]:
+    """將偵測框與同一張畫面上的追蹤框一對一配對，重疊最多者優先。"""
+    pairs = sorted(
+        (
+            (overlap(box, other), index, track_id)
+            for index, box in enumerate(boxes)
+            for track_id, other in known.items()
+        ),
+        reverse=True,
+    )
+    result: list[int | None] = [None] * len(boxes)
+    used: set[int] = set()
+    for score, index, track_id in pairs:
+        if score < MATCH_OVERLAP:
+            break
+        if result[index] is None and track_id not in used:
+            result[index] = track_id
+            used.add(track_id)
+    return result
+
+
 def select_tiles(
     width: int, height: int, size: int, targets: Sequence[Box]
 ) -> list[tuple[int, int]]:
-    """為每個目標挑選中心最接近的區塊，回傳不重複的左上角座標。"""
-    step = size * 5 // 6  # 相鄰區塊重疊 1/6，避免釣竿剛好被切斷
-    grid = sorted({
-        (max(0, min(x, width - size)), max(0, min(y, height - size)))
-        for y in range(0, height, step)
-        for x in range(0, width, step)
-    })
-    chosen: set[tuple[int, int]] = set()
-    for x1, y1, x2, y2 in targets:
-        cx, cy = (x1 + x2 - size) / 2, (y1 + y2 - size) / 2
-        chosen.add(min(grid, key=lambda origin: math.hypot(origin[0] - cx, origin[1] - cy)))
-    return sorted(chosen)
+    """以盡量少的區塊涵蓋所有目標與其周圍，回傳區塊左上角座標。
+
+    每次選擇能涵蓋最多剩餘目標的區塊；候選區塊的角落對齊某個目標的外圍。
+    """
+    remaining = [_expand(box, TILE_MARGIN, width, height) for box in targets]
+    tiles: list[tuple[int, int]] = []
+    while remaining:
+        candidates = {
+            (_clamp(x, width - size), _clamp(y, height - size))
+            for x1, y1, x2, y2 in remaining
+            for x in (x1, x2 - size)
+            for y in (y1, y2 - size)
+        }
+        best = max(
+            sorted(candidates),
+            key=lambda origin: sum(_covers(origin, size, box) for box in remaining),
+        )
+        tiles.append(best)
+        left = [box for box in remaining if not _covers(best, size, box)]
+        # 比區塊還大的目標無法完整涵蓋，仍視為已處理以免無窮迴圈
+        remaining = left if len(left) < len(remaining) else remaining[1:]
+    return sorted(set(tiles))
+
+
+def _expand(box: Box, margin: int, width: int, height: int) -> Box:
+    return (
+        max(0, box[0] - margin), max(0, box[1] - margin),
+        min(width, box[2] + margin), min(height, box[3] + margin),
+    )
+
+
+def _clamp(value: float, limit: int) -> int:
+    return max(0, min(int(value), limit))
+
+
+def _covers(origin: tuple[int, int], size: int, box: Box) -> bool:
+    """區塊是否完整包含框；允許 1 像素的取整誤差。"""
+    left, top = origin
+    return (
+        left <= box[0] + 1 and top <= box[1] + 1
+        and left + size >= box[2] - 1 and top + size >= box[3] - 1
+    )
 
 
 def _rod_line(gray: np.ndarray, box: Box) -> Line | None:
