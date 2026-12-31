@@ -37,7 +37,7 @@ angler:
 
 streams:
   - id: pier
-    name: "碼頭空拍"
+    name: "碼頭釣客辨識"
     url: "${PIER_URL:-samples/pier.mp4}"
     enabled: true
     # 示範座標，並非影片的實際拍攝位置；接上真實攝影機時請改成實際座標並移除 is_demo
