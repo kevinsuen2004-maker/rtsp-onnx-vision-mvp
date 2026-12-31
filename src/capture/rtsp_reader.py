@@ -101,6 +101,16 @@ class FpsCounter:
             self._ticks.popleft()
 
 
+def limit_size(image: np.ndarray, max_side: int | None) -> np.ndarray:
+    """長邊超過上限時等比例縮小，否則原樣回傳。"""
+    height, width = image.shape[:2]
+    if max_side is None or max(height, width) <= max_side:
+        return image
+    scale = max_side / max(height, width)
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    return cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+
+
 class RtspReader:
     """在獨立執行緒持續讀取影像來源，只保留最新一幀。
 
@@ -115,8 +125,10 @@ class RtspReader:
         initial_backoff: float = 1.0,
         max_backoff: float = 30.0,
         timeout_ms: int = 5000,
+        max_side: int | None = None,
     ) -> None:
         self.stream = stream
+        self._max_side = max_side  # 影片檔的長邊上限，None 代表維持原始大小
         self._initial_backoff = initial_backoff
         self._max_backoff = max_backoff
         self._timeout_ms = timeout_ms
@@ -312,7 +324,7 @@ class RtspReader:
                     self._seek_target = None
             if not ok or image is None:
                 return
-            shown = image
+            shown = image = limit_size(image, self._max_side)
             self._publish(image, position, paused=paused)
             position += 1
             # 落後時從現在重新計時，不以快轉方式追趕

@@ -43,9 +43,14 @@ streams:
     # 示範座標，並非影片的實際拍攝位置；接上真實攝影機時請改成實際座標並移除 is_demo
     location: { lat: 25.0339, lng: 121.5645, is_demo: true }
     roi_polygons: []            # 鏡頭會移動，固定區域不適用
+    upload_max_side: 1188       # 上傳影片縮到與範例影片相同大小，像素距離規則才適用
     angler:
       mode: "${PIER_MODE:-live}"                 # live：即時辨識，replay：預先分析
       analysis_path: "${PIER_ANALYSIS:-analysis/pier.json.gz}"
+
+uploads:
+  dir: uploads                  # 每路串流只保留一支，上傳新的就取代舊的
+  max_size_mb: 2048
 
 events:
   cooldown_seconds: 10

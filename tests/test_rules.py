@@ -123,6 +123,7 @@ def test_event_json_contains_required_fields(clock: FakeClock) -> None:
         "in_roi": True,
         "zone": "left",
         "location": {"lat": 25.0, "lng": 121.5, "is_demo": False},
+        "source_name": None,
     }
 
 
