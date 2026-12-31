@@ -71,7 +71,7 @@ class AnglerConfig(_Section):
     detect_interval_seconds: float = Field(default=1.0, gt=0)
     live_rod_every: int = Field(default=2, ge=1)          # 即時模式每幾次偵測檢查一次釣竿
     tile_size: int = Field(default=192, ge=64)
-    size_filter: float = Field(default=2.0, ge=0)         # 0 代表關閉
+    size_filter: float = Field(default=2.5, ge=0)         # 0 代表關閉
     water_near_px: float = Field(default=120, ge=0)       # 0 代表關閉
     pair_distance_px: float = Field(default=12, ge=0)
 
