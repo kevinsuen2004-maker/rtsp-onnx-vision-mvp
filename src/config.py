@@ -62,6 +62,40 @@ class ModelConfig(_Section):
         return PROJECT_ROOT / value
 
 
+class AnglerConfig(_Section):
+    """釣客分析設定；人物使用 ``model``，釣竿使用 ``rod_model``。"""
+
+    rod_model: ModelConfig
+    person_label: str = "person"
+    new_person_conf: UnitFloat = 0.35       # 新出現的人物需達到的信心值
+    detect_interval_seconds: float = Field(default=1.0, gt=0)
+    tile_size: int = Field(default=192, ge=64)
+    size_filter: float = Field(default=2.0, ge=0)         # 0 代表關閉
+    water_near_px: float = Field(default=120, ge=0)       # 0 代表關閉
+    pair_distance_px: float = Field(default=12, ge=0)
+
+
+AnglerMode = Literal["live", "replay"]
+
+
+class StreamAnglerConfig(_Section):
+    """單一串流的釣客分析模式。"""
+
+    mode: AnglerMode = "live"
+    analysis_path: Path | None = None
+
+    @field_validator("analysis_path", mode="before")
+    @classmethod
+    def _empty_to_none(cls, value: Any) -> Any:
+        return None if value == "" else value
+
+    @field_validator("analysis_path")
+    @classmethod
+    def _resolve_path(cls, value: Path | None) -> Path | None:
+        """相對路徑一律以專案根目錄為準。"""
+        return None if value is None else PROJECT_ROOT / value
+
+
 class Location(_Section):
     """WGS84 座標，供 WebGIS 整合使用。"""
 
@@ -85,6 +119,7 @@ class StreamConfig(_Section):
     enabled: bool = True
     location: Location
     roi_polygons: list[RoiPolygon] = []
+    angler: StreamAnglerConfig | None = None  # 有設定時改用釣客分析
 
     @model_validator(mode="after")
     def _unique_zone_names(self) -> StreamConfig:
@@ -138,6 +173,16 @@ class AppConfig(_Section):
     model: ModelConfig = ModelConfig()
     streams: list[StreamConfig] = Field(min_length=1)
     events: EventsConfig = EventsConfig()
+    angler: AnglerConfig | None = None
+
+    @model_validator(mode="after")
+    def _angler_requirements(self) -> AppConfig:
+        if any(stream.angler and stream.enabled for stream in self.streams):
+            if self.angler is None:
+                raise ValueError("串流啟用釣客分析時，需要設定 angler 區塊")
+            if self.model.mock_mode or self.angler.rod_model.mock_mode:
+                raise ValueError("釣客分析需要真實模型，請將 model 與 rod_model 的 mock_mode 設為 false")
+        return self
 
     @model_validator(mode="after")
     def _unique_stream_ids(self) -> AppConfig:

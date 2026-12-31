@@ -13,6 +13,9 @@ from src.inference.detector import Detection
 
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
 _ROI_COLOR = (0, 215, 255)
+_PERSON_COLOR = (0, 225, 255)
+_ROD_COLOR = (255, 80, 0)
+_ANGLER_COLOR = (0, 0, 255)
 _PALETTE: tuple[tuple[int, int, int], ...] = (
     (80, 175, 76), (54, 67, 244), (243, 150, 33), (176, 39, 156),
     (0, 152, 255), (136, 150, 0), (99, 30, 233), (72, 85, 121),
@@ -77,5 +80,36 @@ def annotate(
         _draw_tag(canvas, f"{item.label} {item.confidence:.2f}", x1, y1, color, scale)
 
     if fps is not None:
-        _draw_tag(canvas, f"FPS {fps:.1f}", 8, round(44 * scale) + 8, (40, 40, 40), scale * 1.2)
+        _draw_status(canvas, f"FPS {fps:.1f}", scale)
     return canvas
+
+
+def annotate_anglers(
+    image: np.ndarray,
+    people: Sequence[Detection],
+    anglers: Sequence[Detection],
+    rods: Sequence[tuple[float, float, float, float]],
+    status: str,
+) -> np.ndarray:
+    """繪製釣客分析結果：人物黃框、釣竿藍線、疑似釣客紅框。"""
+    canvas = image.copy()
+    height = canvas.shape[0]
+    scale = max(0.4, height / 1200)
+    line = max(1, round(height / 360))
+    for item in people:  # 人物較多，只畫框以免標籤互相遮蓋
+        x1, y1, x2, y2 = item.bbox
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), _PERSON_COLOR, line)
+    for rod in rods:
+        x1, y1, x2, y2 = (round(v) for v in rod)
+        cv2.line(canvas, (x1, y1), (x2, y2), _ROD_COLOR, line, cv2.LINE_AA)
+    for item in anglers:
+        x1, y1, x2, y2 = item.bbox
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), _ANGLER_COLOR, line)
+        _draw_tag(canvas, "angler?", x1, y1, _ANGLER_COLOR, scale)
+    _draw_status(canvas, status, scale)
+    return canvas
+
+
+def _draw_status(image: np.ndarray, text: str, scale: float) -> None:
+    """在左上角顯示狀態文字。"""
+    _draw_tag(image, text, 8, round(44 * scale) + 8, (40, 40, 40), scale * 1.2)

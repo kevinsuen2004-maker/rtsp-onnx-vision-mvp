@@ -11,18 +11,83 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 
+from src.angler import Analysis, AnglerDetector, AnglerView, LiveAngler, load_analysis
 from src.api.ws import EventHub
-from src.capture import Frame, FpsCounter, RtspReader, StreamStatus
-from src.config import AppConfig, StreamConfig
+from src.capture import FpsCounter, Frame, RtspReader, StreamStatus
+from src.config import AnglerConfig, AnglerMode, AppConfig, StreamConfig
 from src.events import DetectionEvent, EventStore, RuleEngine, WebhookNotifier
-from src.inference import Detector, annotate
+from src.inference import Detector, annotate, annotate_anglers
 
 logger = logging.getLogger(__name__)
+
+
+class AnglerStage:
+    """單一串流的釣客分析，可在即時辨識與預先分析之間切換。"""
+
+    def __init__(
+        self, stream: StreamConfig, detector: AnglerDetector, config: AnglerConfig
+    ) -> None:
+        assert stream.angler is not None
+        self.live = LiveAngler(detector, config, stream.id)
+        self.replay_error: str | None = None
+        self._analysis = self._load(stream)
+        self._mode: AnglerMode = "live"
+        self._applied: AnglerMode = "live"
+        if stream.angler.mode == "replay":
+            if self._analysis is not None:
+                self._mode = "replay"
+            else:
+                logger.warning("[%s] %s；改用即時辨識", stream.id, self.replay_error)
+
+    @property
+    def mode(self) -> AnglerMode:
+        """目前模式。"""
+        return self._mode
+
+    @property
+    def modes(self) -> list[AnglerMode]:
+        """可以使用的模式。"""
+        return ["live"] if self._analysis is None else ["live", "replay"]
+
+    def set_mode(self, mode: AnglerMode) -> None:
+        """切換模式，下一張畫面開始生效。"""
+        if mode not in self.modes:
+            raise ValueError(self.replay_error or f"無法使用的模式：{mode}")
+        self._mode = mode
+
+    def process(self, frame: Frame) -> tuple[AnglerView, AnglerMode]:
+        """取得一張畫面的分析結果與所用模式；只由處理執行緒呼叫。"""
+        mode = self._mode
+        if mode != self._applied:
+            self.live.reset()
+            self._applied = mode
+        if mode == "replay" and self._analysis is not None:
+            return self._analysis.at(frame.position), mode
+        return self.live.process(frame.image, frame.timestamp, frame.position), mode
+
+    def _load(self, stream: StreamConfig) -> Analysis | None:
+        """讀取預先分析檔；無法使用時記錄原因，仍可即時辨識。"""
+        assert stream.angler is not None
+        path = stream.angler.analysis_path
+        if path is None:
+            self.replay_error = "未設定預先分析檔"
+        elif stream.source_type != "file":
+            self.replay_error = "預先分析只適用於影片檔"
+        elif not path.is_file():
+            self.replay_error = f"找不到預先分析檔 {path.name}，請先執行 scripts/analyze_video.py"
+        else:
+            try:
+                return load_analysis(path, Path(stream.source))
+            except ValueError as error:
+                self.replay_error = str(error)
+                logger.warning("[%s] %s", stream.id, error)
+        return None
 
 
 class StreamWorker:
@@ -36,8 +101,10 @@ class StreamWorker:
         on_event: Callable[[DetectionEvent], None],
         jpeg_quality: int,
         loop: asyncio.AbstractEventLoop,
+        angler: AnglerStage | None = None,
     ) -> None:
         self.stream = stream
+        self.angler = angler
         self.viewers = 0  # MJPEG 觀看人數；為 0 時略過繪圖與編碼以節省 CPU
         self._detector = detector
         self._rules = rules
@@ -75,6 +142,8 @@ class StreamWorker:
 
     def start(self) -> None:
         """啟動抓幀與處理執行緒。"""
+        if self.angler is not None:
+            self.angler.live.start()
         self._reader.start()
         self._thread.start()
 
@@ -85,6 +154,8 @@ class StreamWorker:
         self._thread.join(timeout=5)
         if self._thread.is_alive():
             logger.warning("[%s] 處理執行緒未能及時結束", self.stream.id)
+        if self.angler is not None:
+            self.angler.live.stop()
 
     def close_viewers(self) -> None:
         """結束所有 MJPEG 觀看者；必須在 event loop 執行緒呼叫。"""
@@ -114,6 +185,9 @@ class StreamWorker:
 
     def _process(self, frame: Frame) -> None:
         """偵測、評估規則，並在有人觀看時輸出標註畫面。"""
+        if self.angler is not None:
+            self._process_anglers(self.angler, frame)
+            return
         detections = self._detector.detect(frame.image, frame.timestamp)
         self._fps.tick()
         height, width = frame.image.shape[:2]
@@ -122,6 +196,19 @@ class StreamWorker:
         if self.viewers:
             self._publish_jpeg(
                 annotate(frame.image, detections, self.stream.roi_polygons, self.fps)
+            )
+
+    def _process_anglers(self, stage: AnglerStage, frame: Frame) -> None:
+        """釣客分析：只有疑似釣客會產生事件。"""
+        view, mode = stage.process(frame)
+        self._fps.tick()
+        height, width = frame.image.shape[:2]
+        for event in self._rules.evaluate(view.anglers, (width, height), frame.timestamp):
+            self._post(self._on_event, event)
+        if self.viewers:
+            status = f"FPS {self.fps:.1f}" + ("  PRE-ANALYZED" if mode == "replay" else "")
+            self._publish_jpeg(
+                annotate_anglers(frame.image, view.people, view.anglers, view.rods, status)
             )
 
     def _placeholder(self) -> np.ndarray:
@@ -151,6 +238,19 @@ class StreamWorker:
             self._loop.call_soon_threadsafe(callback, *args)
 
 
+def angler_stats(worker: StreamWorker) -> dict[str, Any]:
+    """釣客分析的模式與偵測耗時；一般串流皆為 None 或空清單。"""
+    stage = worker.angler
+    if stage is None:
+        return {"mode": None, "modes": [], "detect_seconds": None}
+    seconds = stage.live.detect_seconds if stage.mode == "live" else None
+    return {
+        "mode": stage.mode,
+        "modes": stage.modes,
+        "detect_seconds": None if seconds is None else round(seconds, 2),
+    }
+
+
 class Pipeline:
     """管理所有串流、事件暫存、廣播與通知；必須在 event loop 中建立。"""
 
@@ -158,6 +258,11 @@ class Pipeline:
         self.config = config
         self.started_at = time.monotonic()
         self.detector = Detector(config.model)
+        anglers: AnglerDetector | None = None
+        if config.angler is not None and any(s.enabled and s.angler for s in config.streams):
+            anglers = AnglerDetector(
+                self.detector, Detector(config.angler.rod_model), config.angler
+            )
         self.store = EventStore(config.events.max_history)
         self.hub = EventHub()
         webhook_url = config.events.webhook_url
@@ -172,6 +277,11 @@ class Pipeline:
                 on_event=self._handle_event,
                 jpeg_quality=config.server.jpeg_quality,
                 loop=loop,
+                angler=(
+                    AnglerStage(stream, anglers, config.angler)
+                    if stream.angler and anglers and config.angler
+                    else None
+                ),
             )
             for stream in config.streams
             if stream.enabled
@@ -213,6 +323,7 @@ class Pipeline:
                     "status": worker.status.value,
                     "fps": round(worker.fps, 1),
                     "capture_fps": round(worker.capture_fps, 1),
+                    **angler_stats(worker),
                 }
                 for worker in self.workers.values()
             ]

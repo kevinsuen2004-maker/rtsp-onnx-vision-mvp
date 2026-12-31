@@ -36,11 +36,15 @@ class StreamStatus(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class Frame:
-    """一幀影像；seq 遞增，可用來判斷是否為新畫面。"""
+    """一幀影像；seq 遞增，可用來判斷是否為新畫面。
+
+    position 為影片檔中的影格編號（從 0 開始），其他來源為 None。
+    """
 
     image: np.ndarray
     timestamp: float
     seq: int
+    position: int | None = None
 
 
 class Capture(Protocol):
@@ -206,15 +210,19 @@ class RtspReader:
                 fps = capture.get(cv2.CAP_PROP_FPS)
                 interval = 1.0 / (fps if 1.0 <= fps <= 240.0 else DEFAULT_FILE_FPS)
             next_due = time.monotonic()
+            position = 0 if self.stream.source_type == "file" else None
 
             while not self._stop_event.is_set():
                 ok, image = capture.read()
                 if not ok and self.stream.source_type == "file":
                     capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    position = 0
                     ok, image = capture.read()
                 if not ok or image is None:
                     return
-                self._publish(image)
+                self._publish(image, position)
+                if position is not None:
+                    position += 1
                 if interval:
                     # 落後時從現在重新計時，不以快轉方式追趕
                     next_due = max(next_due + interval, time.monotonic())
@@ -222,7 +230,7 @@ class RtspReader:
         finally:
             capture.release()
 
-    def _publish(self, image: np.ndarray) -> None:
+    def _publish(self, image: np.ndarray, position: int | None) -> None:
         """以新畫面覆蓋舊畫面，並喚醒等待者。"""
         if self._status is not StreamStatus.CONNECTED:
             logger.info("[%s] 已連線（%s）", self.stream.id, self.stream.safe_url)
@@ -230,5 +238,5 @@ class RtspReader:
         self._fps.tick()
         with self._new_frame:
             self._seq += 1
-            self._frame = Frame(image=image, timestamp=time.time(), seq=self._seq)
+            self._frame = Frame(image, time.time(), self._seq, position)
             self._new_frame.notify_all()

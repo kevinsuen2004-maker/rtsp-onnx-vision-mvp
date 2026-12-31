@@ -96,6 +96,7 @@
   <section aria-label="即時影像">
     <div class="bar">
       <select id="picker" aria-label="選擇攝影機"></select>
+      <select id="mode-picker" aria-label="辨識方式" hidden></select>
       <span class="state" id="stream-state">讀取中</span>
     </div>
     <div class="screen">
@@ -103,8 +104,9 @@
       <img id="video" alt="標註偵測框的即時影像" hidden>
     </div>
     <dl class="facts">
-      <div><dt>偵測 FPS</dt><dd id="fps">–</dd></div>
+      <div><dt id="fps-label">偵測 FPS</dt><dd id="fps">–</dd></div>
       <div><dt>來源 FPS</dt><dd id="capture-fps">–</dd></div>
+      <div id="detect" hidden><dt>每次偵測耗時</dt><dd id="detect-seconds">–</dd></div>
       <div><dt>位置（緯度, 經度）</dt><dd id="location">–</dd></div>
     </dl>
   </section>
@@ -123,8 +125,9 @@
 
 const MAX_EVENTS = 50;
 const LABELS = {
-  person: "行人", bicycle: "自行車", car: "汽車", motorcycle: "機車", bus: "公車", truck: "卡車",
+  person: "行人", angler: "疑似釣客", bicycle: "自行車", car: "汽車", motorcycle: "機車", bus: "公車", truck: "卡車",
 };
+const MODES = { live: "即時辨識", replay: "預先分析" };
 const STATES = {
   connected: ["影像連線正常", "ok"],
   connecting: ["影像連線中", "warn"],
@@ -187,7 +190,39 @@ function showStats(stats) {
   setState($("stream-state"), text, level);
   $("fps").textContent = stats.fps.toFixed(1);
   $("capture-fps").textContent = stats.capture_fps.toFixed(1);
+  $("fps-label").textContent = stats.mode ? "顯示 FPS" : "偵測 FPS";
+  $("detect").hidden = stats.mode !== "live";
+  $("detect-seconds").textContent = stats.detect_seconds == null ? "–" : `${stats.detect_seconds.toFixed(2)} 秒`;
+  showModes(stats);
 }
+
+/* 只有一種模式可用時不顯示選單；切換中或展開時不覆寫使用者的選擇。 */
+function showModes({ mode, modes }) {
+  const picker = $("mode-picker");
+  picker.hidden = modes.length < 2;
+  if ([...picker.options].map((option) => option.value).join() !== modes.join()) {
+    picker.replaceChildren(...modes.map((value) => new Option(MODES[value] ?? value, value)));
+  }
+  if (mode && !picker.disabled && document.activeElement !== picker) picker.value = mode;
+}
+
+$("mode-picker").addEventListener("change", async (event) => {
+  const picker = event.target;
+  picker.disabled = true;
+  try {
+    const response = await fetch(`/api/streams/${encodeURIComponent(current)}/mode`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: picker.value }),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  } catch (error) {
+    console.error(error);
+  } finally {
+    picker.disabled = false;        // 失敗時由下一次統計訊息還原為實際模式
+    picker.blur();
+  }
+});
 
 $("picker").addEventListener("change", (event) => selectStream(event.target.value));
 
