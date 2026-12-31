@@ -58,6 +58,7 @@ class Track:
     angler: bool = False
     rod_box: Box | None = None
     apart_since: float | None = None  # 開始與釣竿分離的時間
+    rod_history: tuple[bool, ...] = ()  # 最近幾次釣竿檢查是否配對成功，新的在後
 
 
 @dataclass(frozen=True, slots=True)

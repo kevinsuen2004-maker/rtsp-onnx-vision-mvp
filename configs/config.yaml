@@ -20,7 +20,7 @@ streams:
     name: "示範攝影機"
     url: "${CAM_01_URL:-mock://demo}"
     enabled: true
-    location: { lat: 25.0339, lng: 121.5645 }   # WGS84，供 WebGIS 使用
+    location: { lat: 25.0339, lng: 121.5645, is_demo: true }   # WGS84，供 WebGIS 使用；is_demo 代表示範座標
     roi_polygons:
       # 座標為相對畫面寬高的比例（0.0-1.0），更換解析度時不需重畫
       - name: crossing
@@ -30,7 +30,7 @@ streams:
     name: "RTSP 範例"
     url: "${CAM_02_URL:-rtsp://localhost:8554/cam-02}"
     enabled: false
-    location: { lat: 25.0478, lng: 121.5170 }
+    location: { lat: 25.0478, lng: 121.5170, is_demo: true }
     roi_polygons: []
 
 events:

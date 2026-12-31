@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -45,6 +46,12 @@ def gray(image: np.ndarray) -> np.ndarray:
 
 def rod(box: tuple[int, int, int, int] = ROD, near_water: bool = True) -> Rod:
     return Rod(box, box, near_water)
+
+
+def confirm_angler(tracker: AnglerTracker, *people: Person) -> None:
+    """連續兩次偵測都有釣竿，使第一個人成為釣客。"""
+    tracker.merge(Findings([*people], [rod()]), 0)
+    tracker.merge(Findings([replace(p, track_id=i + 1) for i, p in enumerate(people)], [rod()]), 0)
 
 
 class FakeDetector:
@@ -156,7 +163,7 @@ def test_blank_region_has_no_rod_line() -> None:
 
 def test_person_with_nearby_rod_becomes_angler() -> None:
     tracker = AnglerTracker(pair_distance=12)
-    tracker.merge(Findings([Person(PERSON, 0.9), Person((100, 100, 120, 120), 0.8)], [rod()]), 0)
+    confirm_angler(tracker, Person(PERSON, 0.9), Person((100, 100, 120, 120), 0.8))
     view = tracker.view()
     assert [item.bbox for item in view.anglers] == [PERSON]
     assert [item.bbox for item in view.people] == [(100, 100, 120, 120)]
@@ -171,14 +178,16 @@ def test_distant_or_inland_rod_is_not_paired(
     target: tuple[int, int, int, int], near_person: bool, near_rod: bool
 ) -> None:
     tracker = AnglerTracker(pair_distance=12)
-    tracker.merge(Findings([Person(PERSON, 0.9, near_person)], [rod(target, near_rod)]), 0)
+    for track_id in (None, 1, 1):
+        item = Person(PERSON, 0.9, near_person, track_id)
+        tracker.merge(Findings([item], [rod(target, near_rod)]), 0)
     assert tracker.view().anglers == []
 
 
 def test_tracks_follow_motion_and_keep_angler_state() -> None:
     tracker = AnglerTracker(pair_distance=12)
     tracker.advance(gray(make_scene()), 0)
-    tracker.merge(Findings([Person(PERSON, 0.9)], [rod()]), 0)
+    confirm_angler(tracker, Person(PERSON, 0.9))
     for index in range(1, 6):
         tracker.advance(gray(make_scene(index * 3)), index / 30)
     assert tracker.boxes[1] == pytest.approx((315, 250, 339, 274), abs=1)
@@ -193,7 +202,7 @@ def test_angler_state_ends_after_leaving_rod() -> None:
     tracker = AnglerTracker(pair_distance=12)
     frame = gray(make_scene())
     tracker.advance(frame, 0)
-    tracker.merge(Findings([Person(PERSON, 0.9)], [rod()]), 0)
+    confirm_angler(tracker, Person(PERSON, 0.9))
     tracker.tracks[0].rod_box = (500, 50, 520, 80)
     tracker.advance(frame, 0.1)
     tracker.advance(frame, 1.5)
@@ -202,10 +211,29 @@ def test_angler_state_ends_after_leaving_rod() -> None:
     assert not tracker.angler_boxes and tracker.boxes
 
 
+def test_single_rod_hit_is_not_enough_but_requests_another_check() -> None:
+    tracker = AnglerTracker(pair_distance=12)
+    tracker.merge(Findings([Person(PERSON, 0.9)], [rod()]), 0)
+    assert not tracker.angler_boxes and tracker.needs_rod_check
+    tracker.merge(Findings([Person(PERSON, 0.9, track_id=1)], []), 1)
+    assert not tracker.angler_boxes and not tracker.needs_rod_check
+
+
+def test_angler_state_ends_after_three_checks_without_rod() -> None:
+    tracker = AnglerTracker(pair_distance=12)
+    confirm_angler(tracker, Person(PERSON, 0.9))
+    seen = [Person(PERSON, 0.9, track_id=1)]
+    states = []
+    for rods in ([], None, [], []):  # None 代表沒有檢查，不列入計算
+        tracker.merge(Findings(seen, rods), 1)
+        states.append(bool(tracker.angler_boxes))
+    assert states == [True, True, True, False]
+
+
 def test_drifted_box_does_not_remain_after_slow_detection() -> None:
     """追蹤框滑開後，新偵測應取代它，而不是在原地留下殘留框。"""
     tracker = AnglerTracker(pair_distance=12)
-    tracker.merge(Findings([Person(PERSON, 0.9)], [rod()]), 0)
+    confirm_angler(tracker, Person(PERSON, 0.9))
     moved = (380, 250, 404, 274)  # 與目前的追蹤框完全不重疊
     tracker.merge(Findings([Person(moved, 0.8, track_id=1)]), 1.5)
     view = tracker.view()
@@ -215,7 +243,7 @@ def test_drifted_box_does_not_remain_after_slow_detection() -> None:
 
 def test_missed_person_is_hidden_and_recovers_angler_state() -> None:
     tracker = AnglerTracker(pair_distance=12)
-    tracker.merge(Findings([Person(PERSON, 0.9)], [rod()]), 0)
+    confirm_angler(tracker, Person(PERSON, 0.9))
     tracker.merge(Findings([]), 1)
     assert tracker.view().people == tracker.view().anglers == []
     assert tracker.rods  # 這次沒有檢查釣竿，保留先前結果

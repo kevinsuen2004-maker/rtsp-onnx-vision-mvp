@@ -45,6 +45,8 @@ class ModelConfig(_Section):
     iou_threshold: UnitFloat = 0.45
     providers: list[str] = Field(default=["CPUExecutionProvider"], min_length=1)
     target_classes: list[str] = []
+    # 推論執行緒閒置時是否忙碌等待：單獨推論時略快，但會與其他工作搶 CPU
+    allow_spinning: bool = True
     mock_mode: bool = True
 
     @field_validator("providers", mode="before")
@@ -102,6 +104,7 @@ class Location(_Section):
 
     lat: float = Field(ge=-90, le=90)
     lng: float = Field(ge=-180, le=180)
+    is_demo: bool = False  # True 代表示範座標，並非實際拍攝位置
 
 
 class RoiPolygon(_Section):

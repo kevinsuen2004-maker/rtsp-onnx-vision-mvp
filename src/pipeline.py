@@ -260,6 +260,7 @@ class Pipeline:
         self.detector = Detector(config.model)
         anglers: AnglerDetector | None = None
         if config.angler is not None and any(s.enabled and s.angler for s in config.streams):
+            cv2.setNumThreads(1)  # 光流的影像小，多執行緒反而與推論搶 CPU
             anglers = AnglerDetector(
                 self.detector, Detector(config.angler.rod_model), config.angler
             )

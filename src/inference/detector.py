@@ -176,8 +176,12 @@ class Detector:
         missing = [name for name in self._config.providers if name not in available]
         if missing:
             logger.warning("Execution Provider 無法使用：%s（可用：%s）", missing, available)
+        options = ort.SessionOptions()
+        options.add_session_config_entry(
+            "session.intra_op.allow_spinning", "1" if self._config.allow_spinning else "0"
+        )
         self._session = ort.InferenceSession(
-            str(path), providers=providers or ["CPUExecutionProvider"]
+            str(path), options, providers=providers or ["CPUExecutionProvider"]
         )
 
         model_input = self._session.get_inputs()[0]

@@ -106,8 +106,8 @@
     <dl class="facts">
       <div><dt id="fps-label">偵測 FPS</dt><dd id="fps">–</dd></div>
       <div><dt>來源 FPS</dt><dd id="capture-fps">–</dd></div>
-      <div id="detect" hidden><dt>每次偵測耗時</dt><dd id="detect-seconds">–</dd></div>
-      <div><dt>位置（緯度, 經度）</dt><dd id="location">–</dd></div>
+      <div id="detect" hidden><dt>平均偵測耗時</dt><dd id="detect-seconds">–</dd></div>
+      <div><dt id="location-label">位置（緯度, 經度）</dt><dd id="location">–</dd></div>
     </dl>
   </section>
 
@@ -180,6 +180,7 @@ video.addEventListener("error", () => {
 function selectStream(id) {
   current = id;
   const stream = streams.find((item) => item.id === id);
+  $("location-label").textContent = stream.location.is_demo ? "示範座標，非實際位置（緯度, 經度）" : "位置（緯度, 經度）";
   $("location").textContent = `${stream.location.lat.toFixed(5)}, ${stream.location.lng.toFixed(5)}`;
   showStats(stream);
   playVideo();

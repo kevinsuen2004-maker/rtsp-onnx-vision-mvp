@@ -14,6 +14,7 @@ model:                          # 人物模型
   iou_threshold: 0.45
   providers: "${ORT_PROVIDERS:-CPUExecutionProvider}"
   target_classes: [person]
+  allow_spinning: false         # 避免推論執行緒空轉，與光流和影像編碼搶 CPU
   mock_mode: false
 
 angler:
@@ -24,6 +25,7 @@ angler:
     iou_threshold: 0.45
     providers: "${ORT_PROVIDERS:-CPUExecutionProvider}"
     target_classes: [fishing_rod]
+    allow_spinning: false
     mock_mode: false
   new_person_conf: 0.35         # 新出現的人物需達到的信心值；調高可減少誤框
   detect_interval_seconds: 1.0  # 偵測間隔；CPU 較慢時會自動拉長
@@ -38,7 +40,8 @@ streams:
     name: "碼頭空拍"
     url: "${PIER_URL:-samples/pier.mp4}"
     enabled: true
-    location: { lat: 25.0339, lng: 121.5645 }   # 請改為實際拍攝位置
+    # 示範座標，並非影片的實際拍攝位置；接上真實攝影機時請改成實際座標並移除 is_demo
+    location: { lat: 25.0339, lng: 121.5645, is_demo: true }
     roi_polygons: []            # 鏡頭會移動，固定區域不適用
     angler:
       mode: "${PIER_MODE:-live}"                 # live：即時辨識，replay：預先分析

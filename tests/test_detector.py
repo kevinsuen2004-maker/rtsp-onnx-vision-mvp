@@ -132,7 +132,7 @@ class FakeSession:
 
     received: np.ndarray
 
-    def __init__(self, path: str, providers: list[str]) -> None:
+    def __init__(self, path: str, options: object, providers: list[str]) -> None:
         self._providers = providers
 
     def get_inputs(self) -> list[SimpleNamespace]:

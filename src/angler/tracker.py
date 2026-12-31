@@ -12,6 +12,8 @@ from src.angler.types import AnglerView, Box, Findings, Line, Track, make_view
 LOST_SECONDS = 3.0        # 超過此時間未再偵測到就移除
 SEPARATE_SECONDS = 1.5    # 與釣竿持續分離超過此時間就取消釣客標記
 SAME_PERSON_OVERLAP = 0.5
+CONFIRM_HITS, CONFIRM_WINDOW = 2, 3  # 最近 3 次釣竿檢查中有 2 次配對成功才算釣客
+ROD_HISTORY = 3           # 連續 3 次檢查都沒有釣竿就取消標記
 SAME_LOOK = 0.8           # 外觀相似度（0-1）達到此值，視為仍是同一人
 PATCH_MARGIN = 4          # 比對外觀時允許的位移（像素）
 MIN_PATCH_SIZE = 6
@@ -31,6 +33,14 @@ class AnglerTracker:
     def boxes(self) -> dict[int, Box]:
         """所有追蹤中的人物框，以追蹤編號為鍵。"""
         return {track.id: track.box for track in self.tracks}
+
+    @property
+    def needs_rod_check(self) -> bool:
+        """是否有人剛配對到一次釣竿，需要再確認。"""
+        return any(
+            track.rod_history[-1:] == (True,) and not track.angler and not track.hidden
+            for track in self.tracks
+        )
 
     @property
     def angler_boxes(self) -> list[Box]:
@@ -80,6 +90,7 @@ class AnglerTracker:
                 current.angler = previous.angler
                 current.rod_box = previous.rod_box
                 current.apart_since = previous.apart_since
+                current.rod_history = previous.rod_history
             updated.append(current)
         seen = {track.id for track in updated}
         for track in self.tracks:
@@ -96,14 +107,17 @@ class AnglerTracker:
             return
         self.rods = [rod.line for rod in findings.rods]
         visible = [track for track in self.tracks if not track.hidden]
+        paired: set[int] = set()
         for rod in findings.rods:
             nearest = min(visible, key=lambda t: gap(t.box, rod.box), default=None)
             if nearest is None or gap(nearest.box, rod.box) > self._pair_distance:
                 continue
             if rod.near_water and nearest.near_water:
-                nearest.angler = True
+                paired.add(nearest.id)
                 nearest.rod_box = rod.box
                 nearest.apart_since = None
+        for track in visible:
+            _update_angler(track, track.id in paired)
 
 
     def _crop(self, box: Box, margin: int = 0) -> np.ndarray | None:
@@ -127,6 +141,15 @@ class AnglerTracker:
         return float(scores.max()) >= SAME_LOOK
 
 
+def _update_angler(track: Track, paired: bool) -> None:
+    """多次檢查都配對到釣竿才標為釣客，避免單次誤判；連續找不到則取消。"""
+    track.rod_history = (*track.rod_history, paired)[-ROD_HISTORY:]
+    if sum(track.rod_history[-CONFIRM_WINDOW:]) >= CONFIRM_HITS:
+        track.angler = True
+    elif not any(track.rod_history):
+        track.angler, track.rod_box, track.apart_since = False, None, None
+
+
 def _check_separation(track: Track, matrix: np.ndarray | None, now: float) -> None:
     """釣竿位置跟著鏡頭移動；人離開釣竿一段時間後取消標記。"""
     if track.rod_box is None:
@@ -141,3 +164,4 @@ def _check_separation(track: Track, matrix: np.ndarray | None, now: float) -> No
         track.apart_since = now
     elif now - track.apart_since >= SEPARATE_SECONDS:
         track.angler, track.rod_box, track.apart_since = False, None, None
+        track.rod_history = ()

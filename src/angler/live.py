@@ -21,6 +21,7 @@ from src.config import AnglerConfig
 logger = logging.getLogger(__name__)
 
 MAX_HOPS = 12         # 補上偵測期間的移動時，最多經過幾步；步距太大會跟丟走動的人
+AVERAGE_COUNT = 6     # 耗時取最近幾次平均，因為是否檢查釣竿會差很多
 MAX_PENDING = 90      # 偵測期間最多保留的灰階畫面
 
 
@@ -60,13 +61,14 @@ class LiveAngler:
         self._result: _Result | None = None
         self._pending: deque[np.ndarray] = deque(maxlen=MAX_PENDING)
         self._stopped = False
-        self._detect_seconds: float | None = None
+        self._durations: deque[float] = deque(maxlen=AVERAGE_COUNT)
         self._thread = threading.Thread(target=self._run, name=f"angler-{name}", daemon=True)
 
     @property
     def detect_seconds(self) -> float | None:
-        """最近一次完整偵測的耗時；尚未完成過時為 None。"""
-        return self._detect_seconds
+        """最近幾次偵測的平均耗時；尚未完成過時為 None。"""
+        durations = tuple(self._durations)
+        return sum(durations) / len(durations) if durations else None
 
     def start(self) -> None:
         """啟動背景偵測執行緒。"""
@@ -129,7 +131,10 @@ class LiveAngler:
                 return
             self._job = _Job(
                 self._generation, image, gray, self._tracker.boxes, self._tracker.angler_boxes,
-                with_rods=self._submitted % self._config.live_rod_every == 0,
+                with_rods=(
+                    self._submitted % self._config.live_rod_every == 0
+                    or self._tracker.needs_rod_check
+                ),
             )
             self._submitted += 1
             self._busy = True
@@ -159,7 +164,7 @@ class LiveAngler:
         """偵測後，把結果移動到偵測期間最新的畫面。"""
         started = time.perf_counter()
         findings = self._detector.detect(job.image, job.known, job.anglers, job.with_rods)
-        self._detect_seconds = time.perf_counter() - started
+        self._durations.append(time.perf_counter() - started)
         with self._changed:
             frames = [job.gray, *self._pending]
         path = sample_frames(frames, MAX_HOPS)

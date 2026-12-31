@@ -97,10 +97,12 @@ WebSocket 訊息以 `type` 區分：
     "bbox": [748, 460, 1055, 619],
     "in_roi": true,
     "zone": "crossing",
-    "location": {"lat": 25.0339, "lng": 121.5645}
+    "location": {"lat": 25.0339, "lng": 121.5645, "is_demo": true}
   }
 }
 ```
+
+`location.is_demo` 為 `true` 時代表示範座標，並非實際拍攝位置，WebGIS 端請勿當成真實位置。設定檔的 `location` 換成實際座標後，請移除 `is_demo`。
 
 `bbox` 為原始畫面的像素座標 `[x1, y1, x2, y2]`，`timestamp` 為 UTC。Webhook 以 POST 傳送 `data` 的內容。
 
@@ -193,7 +195,7 @@ pip install onnxruntime-gpu
    ```
 5. 啟動服務。分析檔存在時，網頁左上方會出現「即時辨識／預先分析」選單；以 `PIER_MODE=replay` 可設定啟動時的模式。
 
-判斷規則：人與釣竿距離在 `pair_distance_px` 內，且兩者都在水邊 `water_near_px` 內，才標為疑似釣客；人離開釣竿 1.5 秒後取消。水面依顏色判斷，不同水色或光線可能需要調整。模型在訓練影片以外的場景，準確度可能明顯下降。
+判斷規則：人與釣竿距離在 `pair_distance_px` 內，且兩者都在水邊 `water_near_px` 內，且最近 3 次釣竿檢查中至少 2 次符合，才標為疑似釣客。人離開釣竿 1.5 秒，或連續 3 次檢查都沒有釣竿時取消。水面依顏色判斷，不同水色或光線可能需要調整。模型在訓練影片以外的場景，準確度可能明顯下降。
 
 ## 專案結構
 
