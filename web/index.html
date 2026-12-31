@@ -56,6 +56,27 @@
   .screen img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   .screen p { padding: 16px; color: var(--muted); text-align: center; }
 
+  .player { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
+  .player button {
+    display: grid; place-items: center; flex: none; width: 40px; height: 40px; padding: 0;
+    border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); cursor: pointer;
+  }
+  .player button:hover { border-color: var(--muted); }
+  .player button:focus-visible, .player input:focus-visible { outline: 2px solid var(--roi); outline-offset: 2px; }
+  .player svg { width: 20px; height: 20px; fill: currentColor; }
+  .player input {
+    --track: linear-gradient(to right, var(--roi) var(--done, 0%), var(--line) var(--done, 0%));
+    flex: 1; min-width: 0; height: 24px; margin: 0; background: none; border-radius: 6px; cursor: pointer;
+    -webkit-appearance: none; appearance: none;
+  }
+  .player input::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: var(--track); }
+  .player input::-moz-range-track { height: 6px; border-radius: 3px; background: var(--track); }
+  .player input::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 16px; height: 16px; margin-top: -5px; border-radius: 50%; background: var(--roi);
+  }
+  .player input::-moz-range-thumb { width: 16px; height: 16px; border: 0; border-radius: 50%; background: var(--roi); }
+  .player output { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+
   .facts { display: flex; flex-wrap: wrap; gap: 12px 36px; margin-top: 14px; }
   .facts dt { color: var(--muted); font-size: 13px; }
   .facts dd { font-size: 18px; font-variant-numeric: tabular-nums; }
@@ -102,6 +123,13 @@
     <div class="screen">
       <p id="notice">正在載入影像</p>
       <img id="video" alt="標註偵測框的即時影像" hidden>
+    </div>
+    <div class="player" id="player" hidden>
+      <button type="button" id="toggle" aria-label="暫停">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path id="toggle-icon"/></svg>
+      </button>
+      <input type="range" id="seek" min="0" max="0" step="0.01" value="0" aria-label="播放進度">
+      <output id="clock" for="seek">0:00 / 0:00</output>
     </div>
     <dl class="facts">
       <div><dt id="fps-label">偵測 FPS</dt><dd id="fps">–</dd></div>
@@ -178,6 +206,11 @@ video.addEventListener("error", () => {
 });
 
 function selectStream(id) {
+  if (id !== current) {             // 換到另一路時，放棄尚未送出的拖曳
+    clearTimeout(seekTimer);
+    seekTimer = 0;
+    dragging = false;
+  }
   current = id;
   const stream = streams.find((item) => item.id === id);
   $("location-label").textContent = stream.location.is_demo ? "示範座標，非實際位置（緯度, 經度）" : "位置（緯度, 經度）";
@@ -188,14 +221,120 @@ function selectStream(id) {
 
 function showStats(stats) {
   const [text, level] = STATES[stats.status] ?? [stats.status, "warn"];
-  setState($("stream-state"), text, level);
-  $("fps").textContent = stats.fps.toFixed(1);
-  $("capture-fps").textContent = stats.capture_fps.toFixed(1);
+  const paused = stats.status === "connected" && stats.playback?.paused;
+  setState($("stream-state"), paused ? "影片已暫停" : text, paused ? "warn" : level);
+  $("fps").textContent = paused ? "–" : stats.fps.toFixed(1);
+  $("capture-fps").textContent = paused ? "–" : stats.capture_fps.toFixed(1);
   $("fps-label").textContent = stats.mode ? "顯示 FPS" : "偵測 FPS";
   $("detect").hidden = stats.mode !== "live";
   $("detect-seconds").textContent = stats.detect_seconds == null ? "–" : `${stats.detect_seconds.toFixed(2)} 秒`;
   showModes(stats);
+  if (!dragging && !commands) setPlayback(stats.playback);
 }
+
+/* ---------- 播放控制（只有影片檔才顯示） ---------- */
+
+const ICONS = { play: "M7 4v16l13-8z", pause: "M6 4h4v16H6zM14 4h4v16h-4z" };
+const SEEK_INTERVAL = 150;       // 拖曳時送出跳轉的最短間隔（毫秒）
+const KEY_STEP = 5;              // 方向鍵每次跳轉的秒數
+let playback = null;             // 伺服器最近回報的狀態，at 為收到的時間
+let dragging = false;
+let commands = 0;                // 尚未回應的指令數；期間忽略較舊的統計訊息
+let commandId = 0;
+let seekTimer = 0;
+
+const formatTime = (seconds) => {
+  const total = Math.floor(seconds);
+  const [h, m, s] = [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60];
+  return (h ? [h, String(m).padStart(2, "0")] : [m]).concat(String(s).padStart(2, "0")).join(":");
+};
+
+function setPlayback(state) {
+  playback = state && { ...state, at: performance.now() };
+  $("player").hidden = !playback;
+  video.style.cursor = playback ? "pointer" : "";
+  if (!playback) return;
+  $("seek").max = playback.duration_seconds;
+  $("toggle-icon").setAttribute("d", playback.paused ? ICONS.play : ICONS.pause);
+  $("toggle").setAttribute("aria-label", playback.paused ? "播放" : "暫停");
+  drawPosition();
+}
+
+/* 伺服器每秒回報一次，中間依經過時間推算，進度才會平順。 */
+function currentPosition() {
+  const { paused, position_seconds: position, duration_seconds: duration, at } = playback;
+  return paused ? position : (position + (performance.now() - at) / 1000) % duration;
+}
+
+function drawPosition() {
+  if (!playback) return;
+  const seek = $("seek");
+  if (!dragging) seek.value = currentPosition();
+  const position = Number(seek.value);
+  const text = `${formatTime(position)} / ${formatTime(playback.duration_seconds)}`;
+  seek.style.setProperty("--done", `${(position / playback.duration_seconds) * 100}%`);
+  if ($("clock").textContent !== text) {
+    $("clock").textContent = text;
+    seek.setAttribute("aria-valuetext", text);
+  }
+}
+
+async function sendPlayback(change) {
+  const [id, stream] = [++commandId, current];
+  commands += 1;
+  try {
+    const response = await fetch(`/api/streams/${encodeURIComponent(stream)}/playback`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(change),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const state = await response.json();
+    if (id === commandId && stream === current && !dragging) setPlayback(state);
+  } catch (error) {
+    console.error(error);           // 由下一次統計訊息還原為實際狀態
+  } finally {
+    commands -= 1;
+  }
+}
+
+function seekTo(seconds) {
+  clearTimeout(seekTimer);
+  seekTimer = 0;
+  const position = Math.min(Math.max(seconds, 0), playback.duration_seconds);
+  setPlayback({ ...playback, position_seconds: position });
+  sendPlayback({ position_seconds: position });
+}
+
+function togglePlayback() {
+  if (!playback) return;
+  const paused = !playback.paused;
+  setPlayback({ ...playback, paused, position_seconds: currentPosition() });
+  sendPlayback({ paused });
+}
+
+$("toggle").addEventListener("click", togglePlayback);
+video.addEventListener("click", togglePlayback);
+$("seek").addEventListener("input", () => {
+  dragging = true;
+  drawPosition();
+  seekTimer ||= setTimeout(() => {
+    seekTimer = 0;
+    sendPlayback({ position_seconds: Number($("seek").value) });
+  }, SEEK_INTERVAL);
+});
+$("seek").addEventListener("change", (event) => {
+  dragging = false;
+  seekTo(Number(event.target.value));
+});
+$("seek").addEventListener("keydown", (event) => {
+  const step = { ArrowLeft: -KEY_STEP, ArrowRight: KEY_STEP }[event.key];
+  if (step) seekTo(currentPosition() + step);
+  else if (event.key === " ") togglePlayback();
+  else return;
+  event.preventDefault();
+});
+setInterval(drawPosition, 100);
 
 /* 只有一種模式可用時不顯示選單；切換中或展開時不覆寫使用者的選擇。 */
 function showModes({ mode, modes }) {
@@ -287,6 +426,7 @@ async function refresh() {
 
   if (!streams.length) {
     current = null;
+    setPlayback(null);
     setState($("stream-state"), "沒有啟用的攝影機", "warn");
     showNotice("請在 configs/config.yaml 啟用至少一路串流");
     return;
@@ -330,6 +470,10 @@ function connect() {
     $("fps").textContent = $("capture-fps").textContent = "–";
     // 伺服器正常關閉時 <img> 不會觸發 error，需主動移除停住的舊畫面
     clearTimeout(videoTimer);
+    clearTimeout(seekTimer);
+    seekTimer = 0;
+    dragging = false;
+    setPlayback(null);
     video.removeAttribute("src");
     showNotice("與伺服器中斷連線，恢復後會自動播放");
     setTimeout(connect, socketDelay);

@@ -8,11 +8,11 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.config import PROJECT_ROOT, AnglerMode, Location, RoiPolygon
 from src.events import DetectionEvent
-from src.pipeline import Pipeline, StreamWorker, angler_stats
+from src.pipeline import Pipeline, StreamWorker, angler_stats, playback_stats
 
 INDEX_HTML = PROJECT_ROOT / "web" / "index.html"
 MJPEG_BOUNDARY = "frame"
@@ -31,6 +31,21 @@ class HealthResponse(BaseModel):
     streams_enabled: int
 
 
+class PlaybackInfo(BaseModel):
+    """影片檔的播放狀態。"""
+
+    paused: bool
+    position_seconds: float
+    duration_seconds: float
+
+
+class PlaybackRequest(BaseModel):
+    """播放控制；省略的欄位維持不變。"""
+
+    paused: bool | None = None
+    position_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
 class StreamInfo(BaseModel):
     """串流資訊；url 已隱藏帳號密碼。"""
 
@@ -43,6 +58,7 @@ class StreamInfo(BaseModel):
     capture_fps: float
     location: Location
     roi_polygons: list[RoiPolygon]
+    playback: PlaybackInfo | None = None      # 只有影片檔才有
     mode: AnglerMode | None = None            # 只有釣客分析串流才有
     modes: list[AnglerMode] = []
     detect_seconds: float | None = None
@@ -103,6 +119,7 @@ async def list_streams(pipeline: PipelineDep) -> list[StreamInfo]:
                 capture_fps=round(worker.capture_fps, 1) if worker else 0.0,
                 location=stream.location,
                 roi_polygons=stream.roi_polygons,
+                playback=playback_stats(worker.playback) if worker else None,
                 **(angler_stats(worker) if worker else {}),
             )
         )
@@ -146,6 +163,19 @@ async def set_mode(stream_id: str, body: ModeRequest, pipeline: PipelineDep) -> 
     except ValueError as error:
         raise HTTPException(409, str(error)) from error
     return body
+
+
+@router.put("/api/streams/{stream_id}/playback")
+async def set_playback(
+    stream_id: str, body: PlaybackRequest, pipeline: PipelineDep
+) -> PlaybackInfo:
+    """暫停、繼續或跳轉影片檔；超過片長時停在最後一格。所有觀看者共用同一播放進度。"""
+    state = playback_stats(
+        _get_worker(pipeline, stream_id).control(body.paused, body.position_seconds)
+    )
+    if state is None:
+        raise HTTPException(409, "只有影片檔可以控制播放")
+    return PlaybackInfo(**state)
 
 
 @router.get("/api/streams/{stream_id}/mjpeg", response_class=StreamingResponse)

@@ -19,10 +19,10 @@ import numpy as np
 
 from src.angler import Analysis, AnglerDetector, AnglerView, LiveAngler, load_analysis
 from src.api.ws import EventHub
-from src.capture import FpsCounter, Frame, RtspReader, StreamStatus
+from src.capture import FpsCounter, Frame, Playback, RtspReader, StreamStatus
 from src.config import AnglerConfig, AnglerMode, AppConfig, StreamConfig
 from src.events import DetectionEvent, EventStore, RuleEngine, WebhookNotifier
-from src.inference import Detector, annotate, annotate_anglers
+from src.inference import Detection, Detector, annotate, annotate_anglers
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,7 @@ class AnglerStage:
         self._analysis = self._load(stream)
         self._mode: AnglerMode = "live"
         self._applied: AnglerMode = "live"
+        self._timeline: int | None = None
         if stream.angler.mode == "replay":
             if self._analysis is not None:
                 self._mode = "replay"
@@ -64,12 +65,14 @@ class AnglerStage:
     def process(self, frame: Frame) -> tuple[AnglerView, AnglerMode]:
         """取得一張畫面的分析結果與所用模式；只由處理執行緒呼叫。"""
         mode = self._mode
-        if mode != self._applied:
+        # 切換模式、跳轉或重頭播放後畫面不連續，舊的追蹤框必須清掉
+        if mode != self._applied or frame.timeline != self._timeline:
             self.live.reset()
-            self._applied = mode
+            self._applied, self._timeline = mode, frame.timeline
         if mode == "replay" and self._analysis is not None:
             return self._analysis.at(frame.position), mode
-        return self.live.process(frame.image, frame.timestamp, frame.position), mode
+        now = frame.timestamp if frame.media_time is None else frame.media_time
+        return self.live.process(frame.image, now, frame.position), mode
 
     def _load(self, stream: StreamConfig) -> Analysis | None:
         """讀取預先分析檔；無法使用時記錄原因，仍可即時辨識。"""
@@ -136,6 +139,17 @@ class StreamWorker:
         return self._reader.fps
 
     @property
+    def playback(self) -> Playback | None:
+        """影片檔的播放狀態；其他來源為 None。"""
+        return self._reader.playback
+
+    def control(
+        self, paused: bool | None = None, position_seconds: float | None = None
+    ) -> Playback | None:
+        """暫停、繼續或跳轉影片；無法控制的來源回傳 None。"""
+        return self._reader.control(paused, position_seconds)
+
+    @property
     def jpeg_seq(self) -> int:
         """最新 JPEG 的序號。"""
         return self._jpeg_seq
@@ -189,10 +203,7 @@ class StreamWorker:
             self._process_anglers(self.angler, frame)
             return
         detections = self._detector.detect(frame.image, frame.timestamp)
-        self._fps.tick()
-        height, width = frame.image.shape[:2]
-        for event in self._rules.evaluate(detections, (width, height), frame.timestamp):
-            self._post(self._on_event, event)
+        self._emit_events(detections, frame)
         if self.viewers:
             self._publish_jpeg(
                 annotate(frame.image, detections, self.stream.roi_polygons, self.fps)
@@ -201,15 +212,22 @@ class StreamWorker:
     def _process_anglers(self, stage: AnglerStage, frame: Frame) -> None:
         """釣客分析：只有疑似釣客會產生事件。"""
         view, mode = stage.process(frame)
-        self._fps.tick()
-        height, width = frame.image.shape[:2]
-        for event in self._rules.evaluate(view.anglers, (width, height), frame.timestamp):
-            self._post(self._on_event, event)
+        self._emit_events(view.anglers, frame)
         if self.viewers:
-            status = f"FPS {self.fps:.1f}" + ("  PRE-ANALYZED" if mode == "replay" else "")
+            status = "PAUSED" if frame.paused else f"FPS {self.fps:.1f}"
+            status += ("  PRE-ANALYZED" if mode == "replay" else "")
             self._publish_jpeg(
                 annotate_anglers(frame.image, view.people, view.anglers, view.rods, status)
             )
+
+    def _emit_events(self, detections: list[Detection], frame: Frame) -> None:
+        """評估規則並送出事件；暫停時畫面不變，不計 FPS 也不重複通知。"""
+        if frame.paused:
+            return
+        self._fps.tick()
+        height, width = frame.image.shape[:2]
+        for event in self._rules.evaluate(detections, (width, height), frame.timestamp):
+            self._post(self._on_event, event)
 
     def _placeholder(self) -> np.ndarray:
         """斷線時的提示畫面，避免觀看者誤把舊畫面當成即時影像。"""
@@ -248,6 +266,17 @@ def angler_stats(worker: StreamWorker) -> dict[str, Any]:
         "mode": stage.mode,
         "modes": stage.modes,
         "detect_seconds": None if seconds is None else round(seconds, 2),
+    }
+
+
+def playback_stats(playback: Playback | None) -> dict[str, Any] | None:
+    """播放狀態的 API 格式；無法控制播放的來源為 None。"""
+    if playback is None:
+        return None
+    return {
+        "paused": playback.paused,
+        "position_seconds": round(playback.position_seconds, 3),
+        "duration_seconds": round(playback.duration_seconds, 3),
     }
 
 
@@ -324,6 +353,7 @@ class Pipeline:
                     "status": worker.status.value,
                     "fps": round(worker.fps, 1),
                     "capture_fps": round(worker.capture_fps, 1),
+                    "playback": playback_stats(worker.playback),
                     **angler_stats(worker),
                 }
                 for worker in self.workers.values()
