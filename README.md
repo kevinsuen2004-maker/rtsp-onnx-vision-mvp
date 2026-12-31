@@ -221,6 +221,25 @@ pip install onnxruntime-gpu
 
 判斷規則：人與釣竿距離在 `pair_distance_px` 內，且兩者都在水邊 `water_near_px` 內，且最近 3 次釣竿檢查中至少 2 次符合，才標為疑似釣客。人離開釣竿 1.5 秒，或連續 3 次檢查都沒有釣竿時取消。水面依顏色判斷，不同水色或光線可能需要調整。模型在訓練影片以外的場景，準確度可能明顯下降。
 
+## 場景更新與重新訓練
+
+無人機的場景常改變，新場景出現漏框時，可以在網頁上走完整個循環。按右上角的「重新訓練」會看到五個步驟：
+
+1. **找出漏框**：上傳新場景的影片，用即時辨識或預先分析播放，看到漏框或誤框時按「標記這個畫面」。
+2. **修正標註**：系統再自動挑約 25 張畫面，並用目前的模型先畫好框，在網頁上修正即可，會自動儲存。
+3. **到 Colab 訓練**：下載訓練包，在 [notebook](training/train_colab.ipynb) 選 L4 GPU 後「全部執行」並上傳。
+4. **匯入新模型**：選擇 Colab 下載的結果 zip，不用解壓縮。
+5. **驗證並啟用**：用驗證畫面實測，看清楚是模型沒找到，還是被信心門檻、水面或大小規則濾掉；啟用立即生效，可隨時換回。
+
+- 每支影片是一個場景，標註會一直累積。訓練包一律包含所有場景和目前的模型，避免學會新場景卻忘記舊場景。
+- 影片前 70% 用於訓練、最後 22% 用於驗證。手動標記的畫面一律用於訓練，前後 2 秒內的驗證畫面會停用，成績才不會虛高。
+- 匯入的模型放在 `models/versions/`，不會覆寫 `models/` 中原本的模型。
+- 準備標註和實測期間會暫停即時辨識。切換模型後，預先分析檔需要重新產生；範例影片請重新執行 `scripts/analyze_video.py`。
+- 第一次使用前，請先在第 4 步匯入上一次的 Colab 結果，或將舊模型的 `.pt` 放在 `weights/`，否則無法產生訓練包。
+- 標註、權重和模型都只存在本機（`labeling/`、`weights/`、`models/`），不會進入版本控制。
+
+相關 API：`GET /api/training` 與其下的 `flags`、`prepare`、`scenes`、`package`、`import`、`check`、`active`，格式見 `/docs`。
+
 ## 專案結構
 
 ```text
@@ -236,6 +255,10 @@ src/angler/detector.py       人物與釣竿偵測、大小與水面過濾
 src/angler/tracker.py        光流追蹤與人竿配對
 src/angler/live.py           背景偵測的即時模式
 src/angler/replay.py         預先分析的產生與讀取
+src/training/scenes.py       標註場景與訓練包內容
+src/training/models.py       模型版本的匯入、切換與退回
+src/training/check.py        以驗證畫面實測並說明漏框原因
+src/training/service.py      重訓流程與背景工作
 src/events/rules.py          ROI 判斷、冷卻與事件格式
 src/events/store.py          事件 Ring Buffer
 src/events/notifier.py       Webhook 推送
@@ -246,6 +269,7 @@ src/analysis_job.py          上傳影片的背景預先分析
 src/pipeline.py              串接各模組的處理執行緒
 src/main.py                  FastAPI 進入點與生命週期
 web/index.html               網頁介面（免打包）
+web/retrain.html             重訓流程頁面
 scripts/export_onnx.py       YOLOv8 .pt 轉 .onnx
 scripts/analyze_video.py     預先分析影片
 scripts/push_sample_rtsp.sh  FFmpeg 循環推流

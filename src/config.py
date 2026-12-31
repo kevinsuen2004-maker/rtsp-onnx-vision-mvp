@@ -185,6 +185,24 @@ class UploadConfig(_Section):
         return PROJECT_ROOT / value
 
 
+class TrainingConfig(_Section):
+    """重訓流程設定；標註、權重與模型都只存在本機。"""
+
+    scenes_dir: Path = Path("labeling/scenes")     # 每個場景的標註畫面，重訓時一併使用
+    versions_dir: Path = Path("models/versions")   # 匯入的模型版本
+    weights_dir: Path = Path("weights")            # 設定檔中的模型所對應的 .pt
+    notebook_url: str = (
+        "https://colab.research.google.com/github/kevinsuen2004-maker/rtsp-onnx-vision-mvp"
+        "/blob/main/training/train_colab.ipynb"
+    )
+
+    @field_validator("scenes_dir", "versions_dir", "weights_dir")
+    @classmethod
+    def _resolve_path(cls, value: Path) -> Path:
+        """相對路徑一律以專案根目錄為準。"""
+        return PROJECT_ROOT / value
+
+
 class AppConfig(_Section):
     """完整應用程式設定。"""
 
@@ -193,6 +211,7 @@ class AppConfig(_Section):
     streams: list[StreamConfig] = Field(min_length=1)
     events: EventsConfig = EventsConfig()
     uploads: UploadConfig = UploadConfig()
+    training: TrainingConfig = TrainingConfig()
     angler: AnglerConfig | None = None
 
     @model_validator(mode="after")

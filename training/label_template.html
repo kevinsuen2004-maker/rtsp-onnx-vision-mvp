@@ -17,6 +17,9 @@
            border-radius: 6px; padding: 5px 12px; cursor: pointer; }
   button:hover { border-color: var(--accent); }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  a.back { color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; text-decoration: none; }
+  a.back:hover { border-color: var(--accent); }
+  [hidden] { display: none !important; }
   button.primary { background: #0b63a5; border-color: #0b63a5; }
   button.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
   #list { overflow-y: auto; border-right: 1px solid var(--line); padding: 8px; }
@@ -40,6 +43,7 @@
 <header>
   <h1 id="title"></h1><span id="progress"></span><span class="grow"></span>
   <input type="file" id="file" accept=".zip" hidden>
+  <a class="back" id="back" href="/retrain" hidden>回到重訓流程</a>
   <button id="load">載入先前的訓練包</button>
   <button id="export" class="primary">匯出訓練包</button>
 </header>
@@ -83,11 +87,13 @@ const canvas = $("canvas"), ctx = canvas.getContext("2d");
 
 let current = 0, selected = -1, activeClass = 0, hidden = false;
 let view = { k: 1, x: 0, y: 0 }, drag = null, undo = [];
-const images = DATA.frames.map((f) => { const i = new Image(); i.src = "data:image/jpeg;base64," + f.jpeg; i.onload = draw; return i; });
+const images = DATA.frames.map((f) => { const i = new Image(); i.src = f.url ?? "data:image/jpeg;base64," + f.jpeg; i.onload = draw; return i; });
 const initial = () => DATA.frames.map((f) => ({ done: false, boxes: f.boxes.map((b) => ({ ...b })) }));
 let state = initial();
 let storageWorks = true;
-try {
+const SERVER = DATA.save_url;   // 有值代表由平台開啟，標註直接存到伺服器
+if (SERVER) state = DATA.state;
+else try {
   const saved = JSON.parse(localStorage.getItem(STORE));
   if (Array.isArray(saved) && saved.length === state.length) state = saved;
 } catch { /* 沒有可用的紀錄，從初步的框開始 */ }
@@ -97,7 +103,33 @@ const boxes = () => state[current].boxes;
 
 function say(text, kind = "") { $("message").textContent = text; $("message").className = kind; }
 
-function save() {
+const dirty = new Set();         // 尚未送到伺服器的畫面
+let saveTimer = 0, sending = null;
+function pushSoon(delay = 400) { clearTimeout(saveTimer); saveTimer = setTimeout(push, delay); }
+async function push() {
+  if (!dirty.size) return;
+  if (sending) return pushSoon();  // 依序送出，較舊的內容才不會蓋掉較新的
+  const sent = [...dirty];
+  dirty.clear();
+  const body = JSON.stringify({ frames: Object.fromEntries(sent.map((i) => [DATA.frames[i].file, state[i]])) });
+  sending = fetch(SERVER, { method: "PUT", headers: { "Content-Type": "application/json" }, body, keepalive: body.length < 60000 });
+  try {
+    const response = await sending;
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!dirty.size) say(state.every((s) => s.done) ? "全部完成並已儲存，請按右上角「回到重訓流程」。" : "已儲存。", "ok");
+  } catch {
+    sent.forEach((i) => dirty.add(i));
+    say("還沒有儲存：無法連到服務，會自動重試。請先不要關閉這個分頁。", "warn");
+    pushSoon(3000);
+  } finally { sending = null; }
+}
+if (SERVER) {
+  addEventListener("pagehide", push);
+  addEventListener("beforeunload", (e) => { if (dirty.size || sending) { push(); e.preventDefault(); } });
+}
+
+function save(index = current) {
+  if (SERVER) { dirty.add(index); return pushSoon(); }
   try { localStorage.setItem(STORE, JSON.stringify(state)); storageWorks = true; }
   catch { storageWorks = false; say("瀏覽器無法自動儲存進度，請在關閉前按「匯出訓練包」備份。", "warn"); }
 }
@@ -105,7 +137,7 @@ function remember() {
   undo.push({ frame: current, value: JSON.stringify(state[current]) });
   if (undo.length > 200) undo.shift();
 }
-function changed() { save(); render(); }
+function changed(index = current) { save(index); render(); }
 
 function fit() {
   const f = frame(), pad = 12;
@@ -151,7 +183,7 @@ function render() {
     const button = document.createElement("button");
     const time = document.createElement("span"), mark = document.createElement("span");
     time.textContent = `${i + 1}. ${DATA.frames[i].time.toFixed(1)} 秒`;
-    mark.textContent = (DATA.frames[i].split === "val" ? "驗證 " : "") + (s.done ? "✓" : "");
+    mark.textContent = ({ val: "驗證 ", gap: "不使用 " }[DATA.frames[i].split] ?? "") + (DATA.frames[i].flagged ? "⚑ " : "") + (s.done ? "✓" : "");
     if (s.done) button.className = "done";
     if (i === current) button.classList.add("on");
     button.append(time, mark);
@@ -278,7 +310,7 @@ function finish() {
   const next = state.findIndex((s, i) => i > current && !s.done);
   const any = next >= 0 ? next : state.findIndex((s) => !s.done);
   if (any >= 0) go(any);
-  else say("全部完成，請按右上角的「匯出訓練包」。", "ok");
+  else say(SERVER ? "全部完成，正在儲存。" : "全部完成，請按右上角的「匯出訓練包」。", "ok");
 }
 function undoLast() {
   const last = undo.pop();
@@ -396,7 +428,10 @@ new ResizeObserver(() => {
   fit();
 }).observe($("stage"));
 render();
-say("進度會自動存在這個瀏覽器。");
+if (SERVER) { $("load").hidden = $("export").hidden = true; $("back").hidden = false; }
+const first = state.findIndex((s) => !s.done);
+if (SERVER && first > 0) go(first);
+say(SERVER ? "修改會自動儲存。" : "進度會自動存在這個瀏覽器。");
 </script>
 </body>
 </html>

@@ -185,7 +185,7 @@ async def _mjpeg_frames(worker: StreamWorker) -> AsyncIterator[bytes]:
         worker.viewers -= 1
 
 
-def _get_worker(pipeline: Pipeline, stream_id: str) -> StreamWorker:
+def get_worker(pipeline: Pipeline, stream_id: str) -> StreamWorker:
     """取得執行中的串流；停用回傳 409，不存在回傳 404。"""
     worker = pipeline.workers.get(stream_id)
     if worker is None:
@@ -198,7 +198,7 @@ def _get_worker(pipeline: Pipeline, stream_id: str) -> StreamWorker:
 @router.put("/api/streams/{stream_id}/mode")
 async def set_mode(stream_id: str, body: ModeRequest, pipeline: PipelineDep) -> ModeRequest:
     """切換即時辨識（live）或預先分析（replay）。"""
-    worker = _get_worker(pipeline, stream_id)
+    worker = get_worker(pipeline, stream_id)
     if worker.angler is None:
         raise HTTPException(409, "此串流未啟用釣客分析")
     try:
@@ -214,14 +214,14 @@ async def set_playback(
 ) -> PlaybackInfo:
     """暫停、繼續或跳轉影片檔；超過片長時停在最後一格。所有觀看者共用同一播放進度。"""
     state = playback_stats(
-        _get_worker(pipeline, stream_id).control(body.paused, body.position_seconds)
+        get_worker(pipeline, stream_id).control(body.paused, body.position_seconds)
     )
     if state is None:
         raise HTTPException(409, "只有影片檔可以控制播放")
     return PlaybackInfo(**state)
 
 
-async def _save_body(request: Request, path: Path, limit: int) -> None:
+async def save_body(request: Request, path: Path, limit: int) -> None:
     """將請求內容分段寫入檔案，超過上限時立即中止。"""
     size = 0
     buffer = bytearray()
@@ -248,7 +248,7 @@ async def upload_video(
 
     請求內容即為影片檔本身（不使用 multipart），檔名由 ``name`` 提供。
     """
-    _get_worker(pipeline, stream_id)
+    get_worker(pipeline, stream_id)
     store = pipeline.uploads.get(stream_id)
     if store is None:
         raise HTTPException(409, "模擬偵測模式不支援上傳影片")
@@ -257,7 +257,7 @@ async def upload_video(
     video = store.create(name)
     saved = False
     try:
-        await _save_body(request, video.path, pipeline.config.uploads.max_size_mb * 1024**2)
+        await save_body(request, video.path, pipeline.config.uploads.max_size_mb * 1024**2)
         await asyncio.to_thread(check_video, video.path)
         saved = True
     except ClientDisconnect as error:
@@ -277,7 +277,7 @@ async def upload_video(
 @router.put("/api/streams/{stream_id}/source")
 async def set_source(stream_id: str, body: SourceRequest, pipeline: PipelineDep) -> SourceInfo:
     """切換設定檔中的來源或上傳影片，從頭開始播放。所有觀看者會一起切換。"""
-    _get_worker(pipeline, stream_id)
+    get_worker(pipeline, stream_id)
     try:
         await pipeline.select_source(stream_id, body.source == "upload")
     except ValueError as error:
@@ -288,7 +288,7 @@ async def set_source(stream_id: str, body: SourceRequest, pipeline: PipelineDep)
 @router.post("/api/streams/{stream_id}/analysis", status_code=202)
 async def start_analysis(stream_id: str, pipeline: PipelineDep) -> SourceInfo:
     """在背景預先分析上傳影片；期間暫停即時辨識，完成後自動切換為預先分析。"""
-    _get_worker(pipeline, stream_id)
+    get_worker(pipeline, stream_id)
     try:
         pipeline.start_analysis(stream_id)
     except ValueError as error:
@@ -299,7 +299,7 @@ async def start_analysis(stream_id: str, pipeline: PipelineDep) -> SourceInfo:
 @router.delete("/api/streams/{stream_id}/analysis")
 async def cancel_analysis(stream_id: str, pipeline: PipelineDep) -> SourceInfo:
     """取消執行中的預先分析，恢復即時辨識。"""
-    _get_worker(pipeline, stream_id)
+    get_worker(pipeline, stream_id)
     await pipeline.cancel_analysis(stream_id)
     return SourceInfo(**pipeline.source_stats(stream_id))
 
@@ -307,7 +307,7 @@ async def cancel_analysis(stream_id: str, pipeline: PipelineDep) -> SourceInfo:
 @router.get("/api/streams/{stream_id}/mjpeg", response_class=StreamingResponse)
 async def stream_mjpeg(stream_id: str, pipeline: PipelineDep) -> StreamingResponse:
     """以 MJPEG 輸出標註後的即時影像。"""
-    worker = _get_worker(pipeline, stream_id)
+    worker = get_worker(pipeline, stream_id)
     return StreamingResponse(
         _mjpeg_frames(worker),
         media_type=f"multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}",

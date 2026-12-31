@@ -20,7 +20,8 @@ class AnalysisJob:
     """一次預先分析；除了分析本身，其餘方法都在 event loop 執行緒呼叫。"""
 
     def __init__(
-        self, video: UploadedVideo, detector: AnglerDetector, config: AnglerConfig, max_side: int
+        self, video: UploadedVideo, detector: AnglerDetector, config: AnglerConfig, max_side: int,
+        model_id: str | None = None,
     ) -> None:
         self.video = video
         self.progress = 0.0
@@ -28,6 +29,7 @@ class AnalysisJob:
         self._detector = detector
         self._config = config
         self._max_side = max_side
+        self._model_id = model_id
         self._cancelled = threading.Event()
         self._started = time.monotonic()
         self._task: asyncio.Task[None] | None = None
@@ -78,6 +80,7 @@ class AnalysisJob:
         analysis = analyze_video(
             self.video.path, self._detector, self._config, self._report,
             max_side=self._max_side, should_stop=self._cancelled.is_set,
+            model_id=self._model_id,
         )
         save_analysis(analysis, self.video.analysis_path)
         return analysis

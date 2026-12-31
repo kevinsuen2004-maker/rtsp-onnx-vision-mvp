@@ -146,6 +146,11 @@ class Detector:
         """實際生效的 Execution Provider；模擬模式為空清單。"""
         return self._session.get_providers() if self._session else []
 
+    @property
+    def class_names(self) -> set[str]:
+        """模型可以辨識的類別。"""
+        return set(self._class_names.values())
+
     def detect(self, image: np.ndarray, timestamp: float | None = None) -> list[Detection]:
         """偵測一張 BGR 影像。
 

@@ -56,6 +56,11 @@
   }
   .upload:hover { border-color: var(--muted); }
   .upload:disabled { color: var(--muted); cursor: default; }
+  .link { text-decoration: none; }
+  .link:focus-visible { outline: 2px solid var(--roi); outline-offset: 2px; }
+  .flag-note { color: var(--muted); }
+  .flag-note[data-level="bad"] { color: var(--bad); }
+  .flag { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 12px; }
   .upload-error { margin: -4px 0 12px; color: var(--bad); }
   .analysis-note { margin: -4px 0 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .screen {
@@ -118,6 +123,7 @@
 <body>
 <header>
   <h1>RTSP 即時物件偵測</h1>
+  <a class="upload link" id="retrain" href="/retrain" hidden>重新訓練</a>
   <span class="mode" id="mode" hidden>模擬偵測</span>
   <span class="state" id="socket" role="status">連線中</span>
 </header>
@@ -145,6 +151,10 @@
       </button>
       <input type="range" id="seek" min="0" max="0" step="0.01" value="0" aria-label="播放進度">
       <output id="clock" for="seek">0:00 / 0:00</output>
+    </div>
+    <div class="flag" id="flag-bar" hidden>
+      <button type="button" class="upload" id="flag">標記這個畫面有漏框或誤框</button>
+      <span class="flag-note" id="flag-note" role="status">看到漏掉的釣客時按一下，之後在「重新訓練」中標註。</span>
     </div>
     <dl class="facts">
       <div><dt id="fps-label">偵測 FPS</dt><dd id="fps">–</dd></div>
@@ -258,6 +268,7 @@ function showStats(stats) {
   $("detect").hidden = stats.mode !== "live";
   $("detect-seconds").textContent = stats.detect_seconds == null ? "–" : `${stats.detect_seconds.toFixed(2)} 秒`;
   showModes(stats);
+  $("flag-bar").hidden = $("retrain").hidden = !stats.mode;  // 只有釣客分析支援重訓
   if (!dragging && !commands) setPlayback(stats.playback);
 }
 
@@ -470,6 +481,29 @@ $("analyze").addEventListener("click", async (event) => {
     applySource(stream, await response.json());
   } catch (error) {
     console.error(error);           // 由下一次統計訊息還原為實際狀態
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("flag").addEventListener("click", async (event) => {
+  const button = event.target;
+  const note = $("flag-note");
+  button.disabled = true;
+  try {
+    const response = await fetch("/api/training/flags", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stream_id: current }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(typeof body.detail === "string" ? body.detail : `HTTP ${response.status}`);
+    const at = playback ? `${formatTime(currentPosition())} 的畫面` : "這個畫面";
+    note.textContent = body.added ? `已標記 ${at}。` : `${at}已經在標註清單中。`;
+    note.dataset.level = "";
+  } catch (error) {
+    note.textContent = `無法標記：${error.message}`;
+    note.dataset.level = "bad";
   } finally {
     button.disabled = false;
   }

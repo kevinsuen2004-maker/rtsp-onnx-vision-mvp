@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>重新訓練模型</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M4 2h8l3 12H1z' fill='none' stroke='%23f2c230' stroke-width='2'/></svg>">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #14181b; --panel: #1c2226; --line: #313a40; --text: #e6eaec; --muted: #9aa7ae;
+    --roi: #f2c230; --ok: #5cc98b; --warn: #f0a04b; --bad: #ef7067;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+    font: 15px/1.6 system-ui, "PingFang TC", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
+  }
+  h1, h2, h3, p, ol, ul { margin: 0; padding: 0; }
+  h1 { font-size: 18px; font-weight: 650; }
+  h2 { font-size: 16px; font-weight: 650; }
+  h3 { font-size: 15px; font-weight: 600; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+  header h1 { margin-right: auto; }
+  main { max-width: 900px; margin: 0 auto; padding: 20px; }
+  .steps { list-style: none; }
+  .step { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 0 16px; padding-bottom: 32px; position: relative; }
+  .step:not(:last-child)::before { content: ""; position: absolute; left: 16px; top: 36px; bottom: 2px; width: 2px; background: var(--line); }
+  .number {
+    display: grid; place-items: center; width: 34px; height: 34px; border: 2px solid var(--line); border-radius: 50%;
+    color: var(--muted); font-weight: 650;
+  }
+  .step.done .number { border-color: var(--ok); color: var(--ok); }
+  .step.next .number { border-color: var(--roi); background: var(--roi); color: #14181b; }
+  .step h2 { line-height: 34px; }
+  .muted { color: var(--muted); }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; margin-top: 12px; }
+  button, .button {
+    padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text);
+    font: inherit; text-decoration: none; cursor: pointer;
+  }
+  button:hover, .button:hover { border-color: var(--muted); }
+  button:focus-visible, .button:focus-visible, a:focus-visible { outline: 2px solid var(--roi); outline-offset: 2px; }
+  button:disabled, .button[aria-disabled="true"] { color: var(--muted); cursor: default; pointer-events: none; }
+  .step.next .main { background: var(--roi); border-color: var(--roi); color: #14181b; font-weight: 600; }
+  .step.next .main:disabled, .step.next .main[aria-disabled="true"] { background: var(--panel); border-color: var(--line); color: var(--muted); font-weight: 400; }
+  .item { margin-top: 12px; padding: 12px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+  .item .row { margin-top: 8px; }
+  .item h3 { overflow-wrap: anywhere; }
+  .tag { margin-left: 8px; color: var(--ok); font-weight: 600; }
+  .wrap { overflow-x: auto; margin-top: 10px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 5px 10px 5px 0; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 400; font-size: 13px; }
+  .note { margin-top: 10px; }
+  .warn { color: var(--warn); }
+  .bad { color: var(--bad); }
+  .good { color: var(--ok); }
+  ul.reasons { margin: 8px 0 0 20px; }
+  progress { width: 220px; height: 8px; accent-color: var(--roi); }
+  #error { margin-bottom: 20px; padding: 10px 14px; border: 1px solid var(--bad); border-radius: 6px; }
+  a { color: var(--roi); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>重新訓練模型</h1>
+  <a class="button" href="/">回到即時影像</a>
+</header>
+<main>
+  <p id="error" class="bad" role="alert" hidden></p>
+  <ol class="steps">
+    <li class="step" id="step-1"><span class="number">1</span><div>
+      <h2>上傳新場景的影片，找出漏框</h2>
+      <p class="muted">在即時影像頁上傳影片，用即時辨識或預先分析播放。看到漏掉的釣客或框錯的東西，就暫停並按「標記這個畫面」。</p>
+      <p class="note" id="source"></p>
+      <div class="row"><a class="button main" href="/">去播放影片</a></div>
+    </div></li>
+    <li class="step" id="step-2"><span class="number">2</span><div>
+      <h2>修正標註</h2>
+      <p class="muted">系統會從目前的影片再挑約 25 張畫面，並先畫好框，你只需要修正。每個場景都會保留，下次重訓一併使用。</p>
+      <div class="row">
+        <button type="button" class="main" id="prepare">準備標註畫面</button>
+        <span id="prepare-state" class="muted"></span>
+      </div>
+      <div id="scenes"></div>
+    </div></li>
+    <li class="step" id="step-3"><span class="number">3</span><div>
+      <h2>到 Colab 訓練</h2>
+      <p class="muted">下載訓練包，在 Colab 選 L4 GPU 後按「全部執行」，依提示上傳訓練包。完成後會自動下載結果 zip。</p>
+      <p class="note" id="package-note"></p>
+      <div class="row">
+        <a class="button main" id="package" href="/api/training/package">下載訓練包</a>
+        <a class="button" id="colab" target="_blank" rel="noopener">開啟 Colab</a>
+      </div>
+    </div></li>
+    <li class="step" id="step-4"><span class="number">4</span><div>
+      <h2>匯入新模型</h2>
+      <p class="muted">選擇 Colab 下載的結果 zip，不用解壓縮。匯入後不會立刻換掉現在的模型。以前匯出的標註（dataset.zip）也從這裡匯入。</p>
+      <div class="row">
+        <button type="button" class="main" id="import">選擇 zip</button>
+        <input type="file" id="file" accept=".zip,application/zip" hidden>
+        <span id="import-state" role="status"></span>
+      </div>
+    </div></li>
+    <li class="step" id="step-5"><span class="number">5</span><div>
+      <h2>驗證並啟用</h2>
+      <p class="muted">先用標註過的驗證畫面實測，再決定要不要啟用。啟用會立即生效，不必重新啟動服務，也可以隨時換回之前的模型。</p>
+      <div id="versions"></div>
+    </div></li>
+  </ol>
+</main>
+<script>
+"use strict";
+const ORIGINAL = "original";
+const TARGETS = [["people", "人物"], ["rods", "釣竿"], ["anglers", "釣客"]];
+const MODEL_NAMES = { person: "人物", rod: "釣竿" };
+const $ = (id) => document.getElementById(id);
+let status = null;
+let stream = null;               // 第一路釣客分析串流
+let timer = 0;
+
+/* 一律以純文字建立內容，檔名與報告不會被當成 HTML。 */
+function make(tag, text = "", className = "") {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  element.className = className;
+  return element;
+}
+
+function showError(text) {
+  $("error").textContent = text;
+  $("error").hidden = !text;
+  if (text) $("error").scrollIntoView({ block: "nearest" });
+}
+
+async function call(url, method = "GET", body = undefined) {
+  const response = await fetch(url, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body && JSON.stringify(body),
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(typeof result?.detail === "string" ? result.detail : `HTTP ${response.status}`);
+  return result;
+}
+
+/** 執行一個會回傳最新狀態的操作。 */
+async function act(...request) {
+  showError("");
+  try { show(await call(...request)); } catch (error) { showError(error.message); }
+}
+
+const versionName = (id) => {
+  if (id === ORIGINAL) return "原本的模型";
+  const [, y, m, d, hour, minute] = id.match(/^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)/);
+  return `${y}/${m}/${d} ${hour}:${minute} 匯入的模型`;
+};
+
+function table(head, rows) {
+  const wrap = make("div", "", "wrap"), element = make("table"), top = make("tr");
+  top.append(...head.map((text) => make("th", text)));
+  element.append(top, ...rows.map((cells) => {
+    const row = make("tr");
+    row.append(...cells.map((item) => (Array.isArray(item) ? make("td", ...item) : make("td", item))));
+    return row;
+  }));
+  wrap.append(element);
+  return wrap;
+}
+
+function show(next) {
+  status = next;
+  const job = status.job, running = Boolean(job?.running);
+  const scenes = status.scenes;
+  const sum = (key) => scenes.reduce((total, scene) => total + scene[key], 0);
+  const unfinished = scenes.some((scene) => scene.done < scene.total);
+
+  /* 1. 影片 */
+  const source = stream.source;
+  const playing = source.active === "upload" ? source.upload.name : stream.url.split(/[\\/]/).pop();
+  $("source").textContent = `目前播放：${playing}` + (sum("flagged") ? `，已標記 ${sum("flagged")} 個畫面。` : "。");
+
+  /* 2. 標註 */
+  const preparing = running && job.kind === "prepare";
+  $("prepare").textContent = preparing ? "取消" : "準備標註畫面";
+  $("prepare").disabled = running && !preparing;
+  $("prepare-state").textContent = preparing
+    ? `正在用現有模型畫框：${Math.floor(job.progress * 100)}%`
+    : sum("waiting") ? `有 ${sum("waiting")} 張畫面等待畫框。` : "";
+  $("scenes").replaceChildren(...scenes.map(sceneItem));
+
+  /* 3. 訓練包 */
+  const lacks = !sum("train_done") ? "訓練" : !sum("val_done") ? "驗證" : "";
+  const ready = !lacks && status.has_weights;
+  $("package").setAttribute("aria-disabled", String(!ready));
+  $("package").tabIndex = ready ? 0 : -1;
+  $("colab").href = status.notebook_url;
+  const done = scenes.filter((scene) => scene.done).length;
+  $("package-note").textContent = lacks
+    ? (sum("done") ? `還缺「${lacks}」畫面，請繼續完成標註。` : "完成標註後就能下載。")
+    : !status.has_weights
+      ? "找不到目前模型的訓練檔（.pt）。請先到第 4 步匯入上一次的 Colab 結果 zip。"
+      : `包含 ${done} 個場景：訓練 ${sum("train_done")} 張、驗證 ${sum("val_done")} 張，以及目前的模型。`
+        + (unfinished ? "還沒完成的畫面不會放進去。" : "");
+  $("package-note").className = `note${!lacks && !status.has_weights ? " warn" : ""}`;
+
+  /* 5. 模型版本 */
+  $("versions").replaceChildren(...[...status.versions, { id: ORIGINAL }].map(versionItem));
+
+  const newest = status.versions[0];
+  const pending = newest && newest.id > (status.active === ORIGINAL ? "" : status.active);
+  const at = pending ? 5 : status.up_to_date ? 1 : ready && !unfinished ? 3 : scenes.length ? 2 : 1;
+  for (let step = 1; step <= 5; step++) {
+    $(`step-${step}`).classList.toggle("next", step === at);
+    $(`step-${step}`).classList.toggle("done", step < at);
+  }
+
+  if (job?.error && !running) showError(job.error);
+  clearTimeout(timer);
+  if (running) timer = setTimeout(refresh, 1000);
+}
+
+function sceneItem(scene) {
+  const item = make("div", "", "item"), row = make("div", "", "row");
+  item.append(make("h3", scene.source));
+  let text = `已完成 ${scene.done} / ${scene.total} 張（訓練 ${scene.train}、驗證 ${scene.val}）`;
+  if (scene.flagged) text += `，其中 ${scene.flagged} 張是你標記的`;
+  item.append(make("p", text, "muted"));
+  if (!scene.val) item.append(make("p", "沒有驗證畫面，無法評估這個場景的成績。影片太短或標記太密集時會這樣。", "warn"));
+  if (scene.total > scene.waiting) {
+    const label = make("a", scene.done < scene.total ? "開始標註" : "查看標註", "button main");
+    label.href = `/label/${encodeURIComponent(scene.id)}`;
+    row.append(label);
+  }
+  const remove = make("button", "刪除");
+  remove.type = "button";
+  remove.disabled = Boolean(status.job?.running);
+  remove.onclick = () => confirmButton(remove, "確定刪除標註？", () => act(`/api/training/scenes/${encodeURIComponent(scene.id)}`, "DELETE"));
+  row.append(remove);
+  item.append(row);
+  return item;
+}
+
+/** 第一次按只改變文字，4 秒內再按一次才執行。 */
+function confirmButton(button, text, run) {
+  if (button.dataset.armed) return run();
+  const before = button.textContent;
+  button.dataset.armed = "1";
+  button.textContent = text;
+  setTimeout(() => { delete button.dataset.armed; button.textContent = before; }, 4000);
+}
+
+function versionItem(version) {
+  const { job, active, check } = status;
+  const item = make("div", "", "item"), title = make("h3", versionName(version.id)), row = make("div", "", "row");
+  const current = version.id === active;
+  if (current) title.append(make("span", "使用中", "tag"));
+  item.append(title);
+  if (version.report?.length) item.append(...reportView(version));
+  if (check?.version === version.id) item.append(...checkView(check));
+
+  const checking = job?.running && job.kind === "check";
+  const test = make("button", checking ? `取消實測（${Math.floor(job.progress * 100)}%）` : "用驗證畫面實測");
+  test.type = "button";
+  test.disabled = Boolean(job?.running && !checking) || !status.scenes.some((scene) => scene.val_done);
+  test.onclick = () => (checking ? act("/api/training/job", "DELETE") : act("/api/training/check", "POST", { version: version.id }));
+  row.append(test);
+  if (!current) {
+    const use = make("button", version.id === ORIGINAL || (active !== ORIGINAL && version.id < active) ? "換回這個模型" : "啟用這個模型", "main");
+    use.type = "button";
+    use.disabled = Boolean(job?.running);
+    use.onclick = async () => { use.disabled = true; use.textContent = "載入中"; await act("/api/training/active", "PUT", { version: version.id }); show(status); };
+    row.append(use);
+  } else if (version.id !== ORIGINAL) {
+    item.append(make("p", "上傳的影片需要重新「預先分析」，才會用新模型的結果播放。", "muted note"));
+  }
+  item.append(row);
+  return item;
+}
+
+const percent = (value) => (typeof value === "number" ? `${Math.round(value * 100)}%` : "–");
+
+/** Colab 的成績；欄位由 notebook 產生，缺少時顯示「–」。 */
+function reportView(version) {
+  const rows = [];
+  let worse = false;
+  for (const entry of version.report) {
+    const name = MODEL_NAMES[entry.model] ?? String(entry.model);
+    const parts = [["全部", entry], ...Object.entries(entry.scenes ?? {})];
+    for (const [scene, scores] of parts.length > 2 ? parts : parts.slice(0, 1)) {
+      const before = scores["舊模型"], after = scores["新模型"];
+      const change = before && after ? after.f1 - before.f1 : 0;
+      worse ||= scene !== "全部" && change < -0.05;
+      rows.push([
+        scene === "全部" ? name : `　${scene}`, percent(before?.recall), percent(after?.recall),
+        percent(before?.precision), [percent(after?.precision), change < -0.05 ? "bad" : change > 0.05 ? "good" : ""],
+      ]);
+    }
+  }
+  const views = [make("p", "Colab 成績", "muted note"), table(["模型", "舊：找到", "新：找到", "舊：框對", "新：框對"], rows)];
+  if (worse) views.push(make("p", "有場景的成績退步，建議先實測再決定。", "warn note"));
+  return views;
+}
+
+/** 平台實測：各場景分開，並說明漏掉的原因。 */
+function checkView(check) {
+  const rows = [], totals = new Map();
+  for (const scene of check.scenes) {
+    for (const [id, result] of Object.entries(scene.models)) {
+      rows.push([scene.id, id === check.version ? "這個模型" : versionName(id),
+        ...TARGETS.flatMap(([key]) => [`${result[key].found} / ${result[key].total}`, String(result[key].wrong)])]);
+      if (id === check.version) {
+        for (const { text, count } of result.reasons) totals.set(text, (totals.get(text) ?? 0) + count);
+      }
+    }
+  }
+  const views = [
+    make("p", "平台實測（找到 / 標註數量）", "muted note"),
+    table(["場景", "模型", ...TARGETS.flatMap(([, name]) => [name, "誤框"])], rows),
+  ];
+  if (totals.size) {
+    const list = make("ul", "", "reasons");
+    list.append(...[...totals].sort((a, b) => b[1] - a[1]).map(([text, count]) => make("li", `${text}：${count} 個`)));
+    views.push(make("p", "這個模型漏掉的原因", "muted note"), list);
+  }
+  return views;
+}
+
+async function refresh() {
+  try { show(await call("/api/training")); }
+  catch (error) { showError(`無法取得狀態：${error.message}`); clearTimeout(timer); timer = setTimeout(refresh, 3000); }
+}
+
+$("prepare").onclick = () => (status.job?.running
+  ? act("/api/training/job", "DELETE")
+  : act("/api/training/prepare", "POST", { stream_id: stream.id }));
+$("import").onclick = () => $("file").click();
+$("file").onchange = async (event) => {
+  const [file] = event.target.files;
+  if (!file) return;
+  showError("");
+  $("import").disabled = true;
+  $("import-state").textContent = "匯入中";
+  try {
+    const response = await fetch(`/api/training/import?name=${encodeURIComponent(file.name)}`, { method: "PUT", body: file });
+    const result = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(typeof result?.detail === "string" ? result.detail : `HTTP ${response.status}`);
+    $("import-state").textContent = result.kind === "version" ? "已匯入新模型，請到第 5 步驗證。" : "已匯入標註。";
+    await refresh();
+  } catch (error) {
+    $("import-state").textContent = "";
+    showError(`無法匯入：${error.message}`);
+  } finally {
+    $("import").disabled = false;
+    event.target.value = "";
+  }
+};
+addEventListener("pageshow", (event) => { if (event.persisted) refresh(); });
+
+(async () => {
+  try {
+    stream = (await call("/api/streams")).find((item) => item.enabled && item.mode);
+    if (!stream) throw new Error("目前的設定檔沒有釣客分析，無法使用重訓流程");
+    await refresh();
+  } catch (error) { showError(error.message); }
+})();
+</script>
+</body>
+</html>

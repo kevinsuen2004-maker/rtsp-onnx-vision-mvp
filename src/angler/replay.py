@@ -57,6 +57,7 @@ class Analysis:
 
     video: VideoInfo
     frames: list[AnglerView]
+    model_id: str | None = None  # 產生結果的模型版本；None 代表設定檔中的模型
 
     def at(self, position: int | None) -> AnglerView:
         """取得指定影格的結果；超出範圍時沿用最後一格。"""
@@ -73,6 +74,7 @@ def analyze_video(
     *,
     max_side: int | None = None,
     should_stop: Callable[[], bool] = lambda: False,
+    model_id: str | None = None,
 ) -> Analysis:
     """逐格分析影片；每隔 ``detect_interval_seconds`` 偵測一次，其餘以光流追蹤。
 
@@ -105,7 +107,7 @@ def analyze_video(
         capture.release()
     if not frames:
         raise ValueError(f"影片沒有可讀取的畫面：{path}")
-    return Analysis(info, frames)
+    return Analysis(info, frames, model_id)
 
 
 def save_analysis(analysis: Analysis, path: Path) -> None:
@@ -113,6 +115,7 @@ def save_analysis(analysis: Analysis, path: Path) -> None:
     video = analysis.video
     payload = {
         "version": FORMAT_VERSION,
+        "model": analysis.model_id,
         "video": {
             "size_bytes": video.size_bytes, "width": video.width,
             "height": video.height, "fps": video.fps,
@@ -133,8 +136,8 @@ def save_analysis(analysis: Analysis, path: Path) -> None:
     temporary.replace(path)
 
 
-def load_analysis(path: Path, video_path: Path) -> Analysis:
-    """讀取分析結果，並確認它屬於這支影片。"""
+def load_analysis(path: Path, video_path: Path, model_id: str | None = None) -> Analysis:
+    """讀取分析結果，並確認它屬於這支影片，且由目前使用的模型產生。"""
     try:
         with gzip.open(path, "rt", encoding="utf-8") as handle:
             payload: dict[str, Any] = json.load(handle)
@@ -153,7 +156,9 @@ def load_analysis(path: Path, video_path: Path) -> Analysis:
         raise ValueError(f"無法讀取預先分析檔 {path}：{error}") from error
     if info != VideoInfo.read(video_path):
         raise ValueError(f"預先分析檔 {path.name} 與影片 {video_path.name} 不符，請重新分析")
-    return Analysis(info, frames)
+    if payload.get("model") != model_id:
+        raise ValueError(f"預先分析檔 {path.name} 是由其他版本的模型產生，請重新分析")
+    return Analysis(info, frames, model_id)
 
 
 def _pack(item: Detection) -> list[float]:
