@@ -30,6 +30,7 @@ class DetectionEvent(BaseModel):
     in_roi: bool
     zone: str | None = None
     location: Location
+    source_name: str | None = None  # 來自上傳影片時為檔名，設定檔中的來源為 None
 
 
 class RuleEngine:
@@ -45,7 +46,9 @@ class RuleEngine:
         stream: StreamConfig,
         cooldown_seconds: float,
         clock: Callable[[], float] = time.monotonic,
+        source_name: str | None = None,
     ) -> None:
+        self._source_name = source_name
         self._stream = stream
         self._cooldown = cooldown_seconds
         self._clock = clock  # 使用單調時鐘，不受系統校時影響
@@ -86,6 +89,7 @@ class RuleEngine:
                         in_roi=zone is not None,
                         zone=zone,
                         location=self._stream.location,
+                        source_name=self._source_name,
                     )
                 )
         return events

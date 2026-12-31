@@ -20,9 +20,10 @@ import numpy as np
 from src.angler import Analysis, AnglerDetector, AnglerView, LiveAngler, load_analysis
 from src.api.ws import EventHub
 from src.capture import FpsCounter, Frame, Playback, RtspReader, StreamStatus
-from src.config import AnglerConfig, AnglerMode, AppConfig, StreamConfig
+from src.config import AnglerConfig, AnglerMode, AppConfig, StreamAnglerConfig, StreamConfig
 from src.events import DetectionEvent, EventStore, RuleEngine, WebhookNotifier
 from src.inference import Detection, Detector, annotate, annotate_anglers
+from src.uploads import UploadedVideo, UploadStore, remove_file
 
 logger = logging.getLogger(__name__)
 
@@ -105,8 +106,10 @@ class StreamWorker:
         jpeg_quality: int,
         loop: asyncio.AbstractEventLoop,
         angler: AnglerStage | None = None,
+        upload: UploadedVideo | None = None,
     ) -> None:
         self.stream = stream
+        self.upload = upload  # 正在播放的上傳影片；None 代表設定檔中的來源
         self.angler = angler
         self.viewers = 0  # MJPEG 觀看人數；為 0 時略過繪圖與編碼以節省 CPU
         self._detector = detector
@@ -114,7 +117,7 @@ class StreamWorker:
         self._on_event = on_event
         self._jpeg_quality = jpeg_quality
         self._loop = loop
-        self._reader = RtspReader(stream)
+        self._reader = RtspReader(stream, max_side=stream.upload_max_side if upload else None)
         self._fps = FpsCounter()
         self._stop_event = threading.Event()
         self._closing = False
@@ -280,6 +283,19 @@ def playback_stats(playback: Playback | None) -> dict[str, Any] | None:
     }
 
 
+def upload_stream(stream: StreamConfig, video: UploadedVideo) -> StreamConfig:
+    """將串流的來源換成上傳影片，沿用相同的模型與規則。
+
+    預先分析檔只屬於原本的影片，因此上傳影片一律即時辨識；拍攝地點未知，
+    座標標為示範，避免 WebGIS 端當成真實位置。
+    """
+    return stream.model_copy(update={
+        "url": str(video.path),
+        "location": stream.location.model_copy(update={"is_demo": True}),
+        "angler": StreamAnglerConfig(mode="live") if stream.angler else None,
+    })
+
+
 class Pipeline:
     """管理所有串流、事件暫存、廣播與通知；必須在 event loop 中建立。"""
 
@@ -287,10 +303,10 @@ class Pipeline:
         self.config = config
         self.started_at = time.monotonic()
         self.detector = Detector(config.model)
-        anglers: AnglerDetector | None = None
+        self._anglers: AnglerDetector | None = None
         if config.angler is not None and any(s.enabled and s.angler for s in config.streams):
             cv2.setNumThreads(1)  # 光流的影像小，多執行緒反而與推論搶 CPU
-            anglers = AnglerDetector(
+            self._anglers = AnglerDetector(
                 self.detector, Detector(config.angler.rod_model), config.angler
             )
         self.store = EventStore(config.events.max_history)
@@ -298,23 +314,78 @@ class Pipeline:
         webhook_url = config.events.webhook_url
         self._notifier = WebhookNotifier(str(webhook_url) if webhook_url else None)
         self._stats_task: asyncio.Task[None] | None = None
-        loop = asyncio.get_running_loop()
+        self._loop = asyncio.get_running_loop()
+        self._streams = {stream.id: stream for stream in config.streams if stream.enabled}
+        self.uploads = {
+            stream.id: UploadStore(config.uploads.dir / stream.id)
+            for stream in self._streams.values()
+            if stream.angler or not config.model.mock_mode  # 模擬偵測框與上傳內容無關，不開放
+        }
+        self._switching = {stream_id: asyncio.Lock() for stream_id in self._streams}
         self.workers: dict[str, StreamWorker] = {
-            stream.id: StreamWorker(
-                stream=stream,
-                detector=self.detector,
-                rules=RuleEngine(stream, config.events.cooldown_seconds),
-                on_event=self._handle_event,
-                jpeg_quality=config.server.jpeg_quality,
-                loop=loop,
-                angler=(
-                    AnglerStage(stream, anglers, config.angler)
-                    if stream.angler and anglers and config.angler
-                    else None
-                ),
-            )
-            for stream in config.streams
-            if stream.enabled
+            stream_id: self._create_worker(stream_id) for stream_id in self._streams
+        }
+
+    def _create_worker(self, stream_id: str, upload: UploadedVideo | None = None) -> StreamWorker:
+        """建立尚未啟動的處理執行緒，播放設定檔中的來源或上傳影片。"""
+        config = self.config
+        stream = self._streams[stream_id]
+        if upload is not None:
+            stream = upload_stream(stream, upload)
+        return StreamWorker(
+            stream=stream,
+            detector=self.detector,
+            rules=RuleEngine(
+                stream,
+                config.events.cooldown_seconds,
+                source_name=upload.name if upload else None,
+            ),
+            on_event=self._handle_event,
+            jpeg_quality=config.server.jpeg_quality,
+            loop=self._loop,
+            angler=(
+                AnglerStage(stream, self._anglers, config.angler)
+                if stream.angler and self._anglers and config.angler
+                else None
+            ),
+            upload=upload,
+        )
+
+    async def play_new_upload(self, stream_id: str, video: UploadedVideo) -> None:
+        """改播新上傳的影片，並刪除被取代的舊影片。"""
+        async with self._switching[stream_id]:
+            previous = self.uploads[stream_id].commit(video)
+            await self._switch(stream_id, video)
+            if previous is not None:  # 舊影片停止播放後才能刪除
+                await asyncio.to_thread(remove_file, previous.path)
+
+    async def select_source(self, stream_id: str, use_upload: bool) -> None:
+        """在設定檔中的來源與上傳影片之間切換；沒有上傳影片時拋出 ValueError。"""
+        async with self._switching[stream_id]:
+            store = self.uploads.get(stream_id)
+            video = store.current if store and use_upload else None
+            if use_upload and video is None:
+                raise ValueError("還沒有上傳影片")
+            if self.workers[stream_id].upload != video:
+                await self._switch(stream_id, video)
+
+    async def _switch(self, stream_id: str, upload: UploadedVideo | None) -> None:
+        """以新的處理執行緒取代舊的，並等舊的釋放影片檔。"""
+        worker = await asyncio.to_thread(self._create_worker, stream_id, upload)
+        old, self.workers[stream_id] = self.workers[stream_id], worker
+        worker.start()
+        old.close_viewers()
+        await asyncio.to_thread(old.stop)
+
+    def source_stats(self, stream_id: str) -> dict[str, Any]:
+        """影片來源的 API 格式。"""
+        store = self.uploads.get(stream_id)
+        upload = store.current if store else None
+        return {
+            "active": "upload" if self.workers[stream_id].upload else "default",
+            "default_type": self._streams[stream_id].source_type,
+            "upload": {"id": upload.id, "name": upload.name} if upload else None,
+            "max_upload_mb": self.config.uploads.max_size_mb if store else None,
         }
 
     def start(self) -> None:
@@ -354,6 +425,7 @@ class Pipeline:
                     "fps": round(worker.fps, 1),
                     "capture_fps": round(worker.capture_fps, 1),
                     "playback": playback_stats(worker.playback),
+                    "source": self.source_stats(worker.stream.id),
                     **angler_stats(worker),
                 }
                 for worker in self.workers.values()

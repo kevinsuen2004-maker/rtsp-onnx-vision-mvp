@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from collections.abc import AsyncIterator
-from typing import Annotated
+from pathlib import Path
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
+from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, Field
 
 from src.config import PROJECT_ROOT, AnglerMode, Location, RoiPolygon
 from src.events import DetectionEvent
 from src.pipeline import Pipeline, StreamWorker, angler_stats, playback_stats
+from src.uploads import VIDEO_SUFFIX, check_video, remove_file
+
+logger = logging.getLogger(__name__)
 
 INDEX_HTML = PROJECT_ROOT / "web" / "index.html"
 MJPEG_BOUNDARY = "frame"
+WRITE_CHUNK_BYTES = 1024 * 1024
 
 router = APIRouter()
 
@@ -46,6 +54,28 @@ class PlaybackRequest(BaseModel):
     position_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
+class UploadInfo(BaseModel):
+    """已上傳的影片。"""
+
+    id: str
+    name: str
+
+
+class SourceInfo(BaseModel):
+    """影片來源；default 為設定檔中的來源，upload 為上傳影片。"""
+
+    active: Literal["default", "upload"]
+    default_type: Literal["mock", "file", "network"]
+    upload: UploadInfo | None
+    max_upload_mb: int | None  # None 代表此串流不開放上傳
+
+
+class SourceRequest(BaseModel):
+    """切換影片來源。"""
+
+    source: Literal["default", "upload"]
+
+
 class StreamInfo(BaseModel):
     """串流資訊；url 已隱藏帳號密碼。"""
 
@@ -59,6 +89,7 @@ class StreamInfo(BaseModel):
     location: Location
     roi_polygons: list[RoiPolygon]
     playback: PlaybackInfo | None = None      # 只有影片檔才有
+    source: SourceInfo | None = None          # 停用的串流為 None
     mode: AnglerMode | None = None            # 只有釣客分析串流才有
     modes: list[AnglerMode] = []
     detect_seconds: float | None = None
@@ -106,13 +137,14 @@ async def health(pipeline: PipelineDep) -> HealthResponse:
 async def list_streams(pipeline: PipelineDep) -> list[StreamInfo]:
     """列出所有串流，包含停用中的串流。"""
     result: list[StreamInfo] = []
-    for stream in pipeline.config.streams:
-        worker = pipeline.workers.get(stream.id)
+    for configured in pipeline.config.streams:
+        worker = pipeline.workers.get(configured.id)
+        stream = worker.stream if worker else configured  # 播放上傳影片時座標標為示範
         result.append(
             StreamInfo(
                 id=stream.id,
                 name=stream.name or stream.id,
-                url=stream.safe_url,
+                url=configured.safe_url,
                 enabled=stream.enabled,
                 status=worker.status.value if worker else "disabled",
                 fps=round(worker.fps, 1) if worker else 0.0,
@@ -120,6 +152,7 @@ async def list_streams(pipeline: PipelineDep) -> list[StreamInfo]:
                 location=stream.location,
                 roi_polygons=stream.roi_polygons,
                 playback=playback_stats(worker.playback) if worker else None,
+                source=pipeline.source_stats(stream.id) if worker else None,
                 **(angler_stats(worker) if worker else {}),
             )
         )
@@ -176,6 +209,70 @@ async def set_playback(
     if state is None:
         raise HTTPException(409, "只有影片檔可以控制播放")
     return PlaybackInfo(**state)
+
+
+async def _save_body(request: Request, path: Path, limit: int) -> None:
+    """將請求內容分段寫入檔案，超過上限時立即中止。"""
+    size = 0
+    buffer = bytearray()
+    with path.open("wb") as handle:
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                raise HTTPException(413, f"影片超過 {limit // 1024**2} MB 上限")
+            buffer += chunk
+            if len(buffer) >= WRITE_CHUNK_BYTES:
+                await asyncio.to_thread(handle.write, bytes(buffer))
+                buffer.clear()
+        handle.write(buffer)
+
+
+@router.put("/api/streams/{stream_id}/upload")
+async def upload_video(
+    stream_id: str,
+    name: Annotated[str, Query(min_length=1, max_length=255)],
+    request: Request,
+    pipeline: PipelineDep,
+) -> SourceInfo:
+    """上傳一支 MP4 並立即改播，取代先前上傳的影片。
+
+    請求內容即為影片檔本身（不使用 multipart），檔名由 ``name`` 提供。
+    """
+    _get_worker(pipeline, stream_id)
+    store = pipeline.uploads.get(stream_id)
+    if store is None:
+        raise HTTPException(409, "模擬偵測模式不支援上傳影片")
+    if not name.lower().endswith(VIDEO_SUFFIX):
+        raise HTTPException(415, "只支援 MP4 影片")
+    video = store.create(name)
+    saved = False
+    try:
+        await _save_body(request, video.path, pipeline.config.uploads.max_size_mb * 1024**2)
+        await asyncio.to_thread(check_video, video.path)
+        saved = True
+    except ClientDisconnect as error:
+        raise HTTPException(400, "上傳已取消") from error
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except OSError as error:
+        logger.exception("無法儲存上傳的影片")
+        raise HTTPException(507, "無法儲存影片，請確認磁碟空間") from error
+    finally:
+        if not saved:
+            await asyncio.to_thread(remove_file, video.path)
+    await pipeline.play_new_upload(stream_id, video)
+    return SourceInfo(**pipeline.source_stats(stream_id))
+
+
+@router.put("/api/streams/{stream_id}/source")
+async def set_source(stream_id: str, body: SourceRequest, pipeline: PipelineDep) -> SourceInfo:
+    """切換設定檔中的來源或上傳影片，從頭開始播放。所有觀看者會一起切換。"""
+    _get_worker(pipeline, stream_id)
+    try:
+        await pipeline.select_source(stream_id, body.source == "upload")
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+    return SourceInfo(**pipeline.source_stats(stream_id))
 
 
 @router.get("/api/streams/{stream_id}/mjpeg", response_class=StreamingResponse)

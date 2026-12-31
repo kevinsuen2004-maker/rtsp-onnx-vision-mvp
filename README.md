@@ -11,6 +11,7 @@
 - **免模型、免攝影機即可展示**：模擬模式提供動態畫面與對齊的偵測框。
 - **CPU / GPU 切換**：改一個環境變數即可使用 CUDA；環境不支援時自動退回 CPU。
 - **影片播放控制**：來源為影片檔時，可暫停、拖曳進度條，並顯示目前時間與總長度。
+- **上傳影片辨識**：在網頁選一支 MP4，上傳後立即播放並即時辨識，可隨時切回原本的來源。
 - **空拍釣客分析**：辨識小人物與釣竿、標出疑似釣客，可切換即時辨識與預先分析播放。
 - **與解析度無關的 ROI**：多邊形以 0.0-1.0 的比例座標定義。
 
@@ -77,6 +78,8 @@ uvicorn src.main:app --reload
 | GET | `/api/streams` | 串流清單、狀態、FPS、座標與 ROI |
 | PUT | `/api/streams/{stream_id}/mode` | 切換釣客分析模式，內容為 `{"mode": "live"}` 或 `{"mode": "replay"}` |
 | PUT | `/api/streams/{stream_id}/playback` | 控制影片檔播放，內容為 `{"paused": true}`、`{"position_seconds": 12.5}` 或兩者；其他來源回傳 409 |
+| PUT | `/api/streams/{stream_id}/upload?name=clip.mp4` | 上傳 MP4 並立即改播；請求內容即為影片檔，不使用 multipart |
+| PUT | `/api/streams/{stream_id}/source` | 切換影片來源，內容為 `{"source": "default"}` 或 `{"source": "upload"}` |
 | GET | `/api/streams/{stream_id}/mjpeg` | 標註後的即時影像 |
 | GET | `/api/events?limit=50` | 最近事件，由新到舊，`limit` 上限 1000 |
 | WS | `/ws/events` | 即時事件與每秒 FPS 統計 |
@@ -99,14 +102,17 @@ WebSocket 訊息以 `type` 區分：
     "bbox": [748, 460, 1055, 619],
     "in_roi": true,
     "zone": "crossing",
-    "location": {"lat": 25.0339, "lng": 121.5645, "is_demo": true}
+    "location": {"lat": 25.0339, "lng": 121.5645, "is_demo": true},
+    "source_name": null
   }
 }
 ```
 
 `location.is_demo` 為 `true` 時代表示範座標，並非實際拍攝位置，WebGIS 端請勿當成真實位置。設定檔的 `location` 換成實際座標後，請移除 `is_demo`。
 
-`bbox` 為原始畫面的像素座標 `[x1, y1, x2, y2]`，`timestamp` 為 UTC。Webhook 以 POST 傳送 `data` 的內容。
+`source_name` 為上傳影片的檔名；事件來自設定檔中的來源時為 `null`。
+
+`bbox` 為辨識畫面的像素座標 `[x1, y1, x2, y2]`，`timestamp` 為 UTC。Webhook 以 POST 傳送 `data` 的內容。
 
 ### 事件規則
 
@@ -144,6 +150,16 @@ WebSocket 訊息以 `type` 區分：
 影片檔會在畫面下方顯示播放鍵與進度條，也可點擊畫面暫停，或在進度條上以左右方向鍵跳轉 5 秒。播放由伺服器控制，因此所有觀看者共用同一進度；暫停期間不會產生事件。RTSP 與模擬畫面沒有總長度，不顯示進度條。
 
 `mock_mode` 只決定**偵測**是否為模擬，**畫面**來源由 `url` 決定。因此可以用真實 RTSP 搭配模擬偵測，先驗證串流；此時偵測框不會對應畫面內容。
+
+### 上傳影片
+
+按網頁上的「上傳影片」選擇一支 MP4，完成後會立即播放並即時辨識，事件會附上檔名。左上方的來源選單可切回原本的來源。
+
+- 每路串流只保留一支，存放在執行服務的電腦上的 `uploads/`；上傳新的會刪除舊的，重新啟動後仍可從選單選取。
+- 所有觀看者共用同一來源，切換時會一起改變，並從頭播放。
+- 上傳影片一律即時辨識，不會套用原本影片的預先分析檔；拍攝地點未知，座標一律標為示範座標。
+- 長邊超過 `upload_max_side` 的影片會先縮小再辨識；單檔上限為 `uploads.max_size_mb`。
+- `mock_mode: true` 時不開放上傳，因為模擬偵測框與影片內容無關。
 
 ### 使用真實模型
 
@@ -221,6 +237,7 @@ src/events/store.py          事件 Ring Buffer
 src/events/notifier.py       Webhook 推送
 src/api/routes.py            REST、MJPEG 與首頁
 src/api/ws.py                WebSocket 廣播
+src/uploads.py               上傳影片的存放與檢查
 src/pipeline.py              串接各模組的處理執行緒
 src/main.py                  FastAPI 進入點與生命週期
 web/index.html               網頁介面（免打包）
@@ -241,7 +258,7 @@ pytest
 
 ## 範圍限制
 
-本 MVP 不含資料庫、帳號權限、錄影回放與跨畫面的身分識別。服務沒有身分驗證，請勿直接暴露於公開網路。
+本 MVP 不含資料庫、帳號權限、上傳歷史、錄影回放與跨畫面的身分識別。服務沒有身分驗證，請勿直接暴露於公開網路。
 
 ## 授權注意
 

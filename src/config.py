@@ -123,6 +123,8 @@ class StreamConfig(_Section):
     enabled: bool = True
     location: Location
     roi_polygons: list[RoiPolygon] = []
+    # 上傳影片的長邊超過此像素時先縮小，讓以像素計的規則維持相同比例，也節省 CPU
+    upload_max_side: int = Field(default=1280, ge=64)
     angler: StreamAnglerConfig | None = None  # 有設定時改用釣客分析
 
     @model_validator(mode="after")
@@ -170,6 +172,19 @@ class EventsConfig(_Section):
         return None if value == "" else value
 
 
+class UploadConfig(_Section):
+    """上傳影片設定。"""
+
+    dir: Path = Path("uploads")
+    max_size_mb: int = Field(default=2048, ge=1)
+
+    @field_validator("dir")
+    @classmethod
+    def _resolve_path(cls, value: Path) -> Path:
+        """相對路徑一律以專案根目錄為準。"""
+        return PROJECT_ROOT / value
+
+
 class AppConfig(_Section):
     """完整應用程式設定。"""
 
@@ -177,6 +192,7 @@ class AppConfig(_Section):
     model: ModelConfig = ModelConfig()
     streams: list[StreamConfig] = Field(min_length=1)
     events: EventsConfig = EventsConfig()
+    uploads: UploadConfig = UploadConfig()
     angler: AnglerConfig | None = None
 
     @model_validator(mode="after")
