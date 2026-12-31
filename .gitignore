@@ -33,3 +33,9 @@ htmlcov/
 .vscode/
 .DS_Store
 *.log
+
+# 標註與訓練（含影片畫面與權重）
+/labeling/
+*-dataset*.zip
+*-weights*.zip
+*-result-*.zip
