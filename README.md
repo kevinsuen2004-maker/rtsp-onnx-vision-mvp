@@ -10,6 +10,7 @@
 - **自動重連**：斷線後以 1、2、4 … 最長 30 秒的間隔重試，恢復後重新計算。
 - **免模型、免攝影機即可展示**：模擬模式提供動態畫面與對齊的偵測框。
 - **CPU / GPU 切換**：改一個環境變數即可使用 CUDA；環境不支援時自動退回 CPU。
+- **空拍釣客分析**：辨識小人物與釣竿、標出疑似釣客，可切換即時辨識與預先分析播放。
 - **與解析度無關的 ROI**：多邊形以 0.0-1.0 的比例座標定義。
 
 ## 架構
@@ -73,6 +74,7 @@ uvicorn src.main:app --reload
 | GET | `/` | 網頁介面 |
 | GET | `/api/health` | 服務狀態；有啟用中的串流未連線時為 `degraded` |
 | GET | `/api/streams` | 串流清單、狀態、FPS、座標與 ROI |
+| PUT | `/api/streams/{stream_id}/mode` | 切換釣客分析模式，內容為 `{"mode": "live"}` 或 `{"mode": "replay"}` |
 | GET | `/api/streams/{stream_id}/mjpeg` | 標註後的即時影像 |
 | GET | `/api/events?limit=50` | 最近事件，由新到舊，`limit` 上限 1000 |
 | WS | `/ws/events` | 即時事件與每秒 FPS 統計 |
@@ -95,10 +97,12 @@ WebSocket 訊息以 `type` 區分：
     "bbox": [748, 460, 1055, 619],
     "in_roi": true,
     "zone": "crossing",
-    "location": {"lat": 25.0339, "lng": 121.5645}
+    "location": {"lat": 25.0339, "lng": 121.5645, "is_demo": true}
   }
 }
 ```
+
+`location.is_demo` 為 `true` 時代表示範座標，並非實際拍攝位置，WebGIS 端請勿當成真實位置。設定檔的 `location` 換成實際座標後，請移除 `is_demo`。
 
 `bbox` 為原始畫面的像素座標 `[x1, y1, x2, y2]`，`timestamp` 為 UTC。Webhook 以 POST 傳送 `data` 的內容。
 
@@ -163,16 +167,51 @@ pip install onnxruntime-gpu
 
 接著設定 `ORT_PROVIDERS=CUDAExecutionProvider,CPUExecutionProvider`。CUDA 與 cuDNN 版本需符合 [ONNX Runtime 相容表](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)。
 
+## 空拍釣客分析
+
+[`configs/pier.yaml`](configs/pier.yaml) 用於由上往下的碼頭空拍影片：黃框為人物、藍線為釣竿、紅框為疑似釣客。只有疑似釣客會產生事件，結果需人工核對。
+
+| 模式 | 做法 | 適用 |
+| --- | --- | --- |
+| `live` 即時辨識 | 背景每秒偵測一次人物、每兩次檢查一次釣竿（CPU 較慢時自動拉長），其餘畫面以光流追蹤 | 影片、RTSP |
+| `replay` 預先分析 | 先分析整支影片並存檔，播放時不需推論，畫面會標示 `PRE-ANALYZED` | 只限影片檔 |
+
+準備步驟（模型、影片與分析檔都不會進入版本控制）：
+
+1. 在匯出用的虛擬環境，將人物與釣竿權重轉成 ONNX：
+
+   ```bash
+   python scripts/export_onnx.py --weights person.pt --output models/pier-person.onnx --input-size 1920 992
+   python scripts/export_onnx.py --weights rod.pt --output models/pier-rod.onnx --input-size 640 640
+   ```
+
+   模型類別名稱需為 `person` 與 `fishing_rod`，輸出需為 YOLOv8 格式 `(1, 4 + 類別數, 候選框數)`。
+2. 將影片放在 `samples/pier.mp4`。
+3. 在 `.env` 設定 `VISION_CONFIG=configs/pier.yaml`。
+4. 若要使用預先分析，先執行一次；更換影片、模型或規則後需重新執行：
+
+   ```bash
+   python scripts/analyze_video.py
+   ```
+5. 啟動服務。分析檔存在時，網頁左上方會出現「即時辨識／預先分析」選單；以 `PIER_MODE=replay` 可設定啟動時的模式。
+
+判斷規則：人與釣竿距離在 `pair_distance_px` 內，且兩者都在水邊 `water_near_px` 內，且最近 3 次釣竿檢查中至少 2 次符合，才標為疑似釣客。人離開釣竿 1.5 秒，或連續 3 次檢查都沒有釣竿時取消。水面依顏色判斷，不同水色或光線可能需要調整。模型在訓練影片以外的場景，準確度可能明顯下降。
+
 ## 專案結構
 
 ```text
 configs/config.yaml          伺服器、模型、串流與事件設定
+configs/pier.yaml            空拍碼頭釣客分析設定
 src/config.py                設定載入與驗證
 src/capture/rtsp_reader.py   背景抓幀、重連、影片循環
 src/capture/synthetic.py     模擬場景
 src/inference/detector.py    ONNX 推論與模擬偵測
 src/inference/labels.py      COCO 類別名稱
 src/inference/visualizer.py  偵測框、ROI 與 FPS 繪製
+src/angler/detector.py       人物與釣竿偵測、大小與水面過濾
+src/angler/tracker.py        光流追蹤與人竿配對
+src/angler/live.py           背景偵測的即時模式
+src/angler/replay.py         預先分析的產生與讀取
 src/events/rules.py          ROI 判斷、冷卻與事件格式
 src/events/store.py          事件 Ring Buffer
 src/events/notifier.py       Webhook 推送
@@ -182,6 +221,7 @@ src/pipeline.py              串接各模組的處理執行緒
 src/main.py                  FastAPI 進入點與生命週期
 web/index.html               網頁介面（免打包）
 scripts/export_onnx.py       YOLOv8 .pt 轉 .onnx
+scripts/analyze_video.py     預先分析影片
 scripts/push_sample_rtsp.sh  FFmpeg 循環推流
 docker-compose.yml           MediaMTX 測試伺服器
 tests/                       單元測試
@@ -197,7 +237,7 @@ pytest
 
 ## 範圍限制
 
-本 MVP 不含資料庫、帳號權限、錄影回放與物件追蹤。服務沒有身分驗證，請勿直接暴露於公開網路。
+本 MVP 不含資料庫、帳號權限、錄影回放與跨畫面的身分識別。服務沒有身分驗證，請勿直接暴露於公開網路。
 
 ## 授權注意
 

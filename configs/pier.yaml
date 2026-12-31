@@ -1,0 +1,53 @@
+# 空拍碼頭展示：辨識人物與釣竿，標出疑似釣客。
+# 使用方式：在 .env 設定 VISION_CONFIG=configs/pier.yaml，準備步驟見 README。
+
+server:
+  host: "${SERVER_HOST:-127.0.0.1}"
+  port: "${SERVER_PORT:-8000}"
+  log_level: "${LOG_LEVEL:-info}"
+  jpeg_quality: 80
+
+model:                          # 人物模型
+  path: "${PIER_PERSON_MODEL:-models/pier-person.onnx}"
+  input_size: [1920, 992]       # 將 1188x604 的畫面放大辨識，才看得清楚小人物
+  conf_threshold: 0.09          # 低信心結果只用來更新已追蹤的人物，見 new_person_conf
+  iou_threshold: 0.45
+  providers: "${ORT_PROVIDERS:-CPUExecutionProvider}"
+  target_classes: [person]
+  allow_spinning: false         # 避免推論執行緒空轉，與光流和影像編碼搶 CPU
+  mock_mode: false
+
+angler:
+  rod_model:                    # 釣竿模型，只辨識水邊人物附近的區塊
+    path: "${PIER_ROD_MODEL:-models/pier-rod.onnx}"
+    input_size: [640, 640]
+    conf_threshold: 0.3
+    iou_threshold: 0.45
+    providers: "${ORT_PROVIDERS:-CPUExecutionProvider}"
+    target_classes: [fishing_rod]
+    allow_spinning: false
+    mock_mode: false
+  new_person_conf: 0.35         # 新出現的人物需達到的信心值；調高可減少誤框
+  detect_interval_seconds: 1.0  # 偵測間隔；CPU 較慢時會自動拉長
+  live_rod_every: 2             # 即時模式每 2 次偵測檢查 1 次釣竿，讓人物框更新較快
+  tile_size: 192                # 釣竿區塊邊長（原始像素）
+  size_filter: 2.5              # 剔除大小偏離中位數超過此倍數的人物，0 為關閉
+  water_near_px: 120            # 人與釣竿都在水邊此距離內才算釣客，0 為關閉
+  pair_distance_px: 12          # 人與釣竿的最大配對距離
+
+streams:
+  - id: pier
+    name: "碼頭釣客辨識"
+    url: "${PIER_URL:-samples/pier.mp4}"
+    enabled: true
+    # 示範座標，並非影片的實際拍攝位置；接上真實攝影機時請改成實際座標並移除 is_demo
+    location: { lat: 25.0339, lng: 121.5645, is_demo: true }
+    roi_polygons: []            # 鏡頭會移動，固定區域不適用
+    angler:
+      mode: "${PIER_MODE:-live}"                 # live：即時辨識，replay：預先分析
+      analysis_path: "${PIER_ANALYSIS:-analysis/pier.json.gz}"
+
+events:
+  cooldown_seconds: 10
+  webhook_url: "${WEBHOOK_URL:-}"
+  max_history: 200

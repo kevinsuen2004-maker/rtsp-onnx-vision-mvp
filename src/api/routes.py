@@ -10,9 +10,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
-from src.config import PROJECT_ROOT, Location, RoiPolygon
+from src.config import PROJECT_ROOT, AnglerMode, Location, RoiPolygon
 from src.events import DetectionEvent
-from src.pipeline import Pipeline, StreamWorker
+from src.pipeline import Pipeline, StreamWorker, angler_stats
 
 INDEX_HTML = PROJECT_ROOT / "web" / "index.html"
 MJPEG_BOUNDARY = "frame"
@@ -43,6 +43,15 @@ class StreamInfo(BaseModel):
     capture_fps: float
     location: Location
     roi_polygons: list[RoiPolygon]
+    mode: AnglerMode | None = None            # 只有釣客分析串流才有
+    modes: list[AnglerMode] = []
+    detect_seconds: float | None = None
+
+
+class ModeRequest(BaseModel):
+    """切換釣客分析模式。"""
+
+    mode: AnglerMode
 
 
 def get_pipeline(request: Request) -> Pipeline:
@@ -94,6 +103,7 @@ async def list_streams(pipeline: PipelineDep) -> list[StreamInfo]:
                 capture_fps=round(worker.capture_fps, 1) if worker else 0.0,
                 location=stream.location,
                 roi_polygons=stream.roi_polygons,
+                **(angler_stats(worker) if worker else {}),
             )
         )
     return result
@@ -115,14 +125,33 @@ async def _mjpeg_frames(worker: StreamWorker) -> AsyncIterator[bytes]:
         worker.viewers -= 1
 
 
-@router.get("/api/streams/{stream_id}/mjpeg", response_class=StreamingResponse)
-async def stream_mjpeg(stream_id: str, pipeline: PipelineDep) -> StreamingResponse:
-    """以 MJPEG 輸出標註後的即時影像。"""
+def _get_worker(pipeline: Pipeline, stream_id: str) -> StreamWorker:
+    """取得執行中的串流；停用回傳 409，不存在回傳 404。"""
     worker = pipeline.workers.get(stream_id)
     if worker is None:
         if any(stream.id == stream_id for stream in pipeline.config.streams):
             raise HTTPException(409, f"串流已停用：{stream_id}")
         raise HTTPException(404, f"找不到串流：{stream_id}")
+    return worker
+
+
+@router.put("/api/streams/{stream_id}/mode")
+async def set_mode(stream_id: str, body: ModeRequest, pipeline: PipelineDep) -> ModeRequest:
+    """切換即時辨識（live）或預先分析（replay）。"""
+    worker = _get_worker(pipeline, stream_id)
+    if worker.angler is None:
+        raise HTTPException(409, "此串流未啟用釣客分析")
+    try:
+        worker.angler.set_mode(body.mode)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+    return body
+
+
+@router.get("/api/streams/{stream_id}/mjpeg", response_class=StreamingResponse)
+async def stream_mjpeg(stream_id: str, pipeline: PipelineDep) -> StreamingResponse:
+    """以 MJPEG 輸出標註後的即時影像。"""
+    worker = _get_worker(pipeline, stream_id)
     return StreamingResponse(
         _mjpeg_frames(worker),
         media_type=f"multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}",
