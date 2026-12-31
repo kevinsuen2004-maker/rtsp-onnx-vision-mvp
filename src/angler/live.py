@@ -54,6 +54,7 @@ class LiveAngler:
         self._shape: tuple[int, ...] | None = None
         self._last_submit = float("-inf")
         self._submitted = 0
+        self._submitted_position: int | None = None
 
         self._changed = threading.Condition()  # 保護以下與背景執行緒共用的狀態
         self._job: _Job | None = None
@@ -89,6 +90,7 @@ class LiveAngler:
         self._last_position = None
         self._last_submit = float("-inf")
         self._submitted = 0
+        self._submitted_position = None
         with self._changed:
             self._result = None
             self._pending.clear()
@@ -98,8 +100,8 @@ class LiveAngler:
 
         Args:
             image: BGR 畫面。
-            now: 擷取時間（秒）。
-            position: 影片檔的影格編號；倒退代表影片已重頭播放。
+            now: 畫面時間（秒）；影片檔應使用影片中的時間，暫停時才不會繼續計時。
+            position: 影片檔的影格編號；倒退代表影片已重頭播放，不變代表暫停中。
         """
         looped = (
             position is not None
@@ -122,7 +124,12 @@ class LiveAngler:
         return self._tracker.view()
 
     def _submit(self, image: np.ndarray, gray: np.ndarray) -> None:
-        """背景執行緒閒置且間隔已到時，送出新的偵測工作。"""
+        """背景執行緒閒置且間隔已到時，送出新的偵測工作。
+
+        暫停中的同一格只偵測一次，否則重複的結果會被當成多次確認而誤標釣客。
+        """
+        if self._last_position is not None and self._last_position == self._submitted_position:
+            return
         started = time.monotonic()
         if started - self._last_submit < self._config.detect_interval_seconds:
             return
@@ -141,6 +148,7 @@ class LiveAngler:
             self._pending.clear()
             self._changed.notify_all()
         self._last_submit = started
+        self._submitted_position = self._last_position
 
     def _run(self) -> None:
         while True:

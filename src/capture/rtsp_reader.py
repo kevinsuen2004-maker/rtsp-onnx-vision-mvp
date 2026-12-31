@@ -1,4 +1,4 @@
-"""背景抓幀執行緒：最新幀覆蓋、斷線自動重連、本地影片循環播放。"""
+"""背景抓幀執行緒：最新幀覆蓋、斷線自動重連、本地影片循環播放與播放控制。"""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
 DEFAULT_FILE_FPS = 25.0
+PAUSED_REFRESH_SECONDS = 0.25  # 暫停時重送同一格的間隔，讓新觀看者與背景偵測結果得以顯示
 
 
 class StreamStatus(str, Enum):
@@ -38,13 +39,26 @@ class StreamStatus(str, Enum):
 class Frame:
     """一幀影像；seq 遞增，可用來判斷是否為新畫面。
 
-    position 為影片檔中的影格編號（從 0 開始），其他來源為 None。
+    position 為影片檔中的影格編號（從 0 開始），media_time 為該格在影片中的秒數，
+    其他來源皆為 None。timeline 在跳轉或重頭播放時遞增，代表與先前畫面不連續。
     """
 
     image: np.ndarray
     timestamp: float
     seq: int
     position: int | None = None
+    media_time: float | None = None
+    timeline: int = 0
+    paused: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Playback:
+    """影片檔的播放狀態。"""
+
+    paused: bool
+    position_seconds: float
+    duration_seconds: float
 
 
 class Capture(Protocol):
@@ -114,6 +128,15 @@ class RtspReader:
         self._fps = FpsCounter()
         self._thread: threading.Thread | None = None
 
+        self._wake = threading.Event()  # 有新的播放指令或要停止時，提早結束等待
+        self._control = threading.Lock()  # 保護以下播放狀態
+        self._paused = False
+        self._seek_target: int | None = None
+        self._position = 0
+        self._frame_count = 0  # 0 代表不是影片檔或長度未知，無法控制播放
+        self._file_fps = DEFAULT_FILE_FPS
+        self._timeline = 0
+
     @property
     def status(self) -> StreamStatus:
         """目前連線狀態。"""
@@ -123,6 +146,32 @@ class RtspReader:
     def fps(self) -> float:
         """實際抓幀 FPS。"""
         return self._fps.value
+
+    @property
+    def playback(self) -> Playback | None:
+        """播放狀態；即時串流、模擬畫面或長度未知的影片為 None。"""
+        with self._control:
+            if not self._frame_count:
+                return None
+            position = self._position if self._seek_target is None else self._seek_target
+            return Playback(
+                self._paused, position / self._file_fps, self._frame_count / self._file_fps
+            )
+
+    def control(
+        self, paused: bool | None = None, position_seconds: float | None = None
+    ) -> Playback | None:
+        """暫停、繼續或跳轉，並回傳新狀態；無法控制的來源回傳 None。"""
+        with self._control:
+            if not self._frame_count:
+                return None
+            if paused is not None:
+                self._paused = paused
+            if position_seconds is not None:
+                target = round(position_seconds * self._file_fps)
+                self._seek_target = min(max(target, 0), self._frame_count - 1)
+        self._wake.set()
+        return self.playback
 
     def start(self) -> None:
         """啟動背景執行緒；已在執行時不重複啟動。"""
@@ -138,6 +187,7 @@ class RtspReader:
     def stop(self) -> None:
         """通知執行緒結束並等待資源釋放。"""
         self._stop_event.set()
+        self._wake.set()
         with self._new_frame:
             self._new_frame.notify_all()
         if self._thread is None:
@@ -204,25 +254,20 @@ class RtspReader:
         try:
             if not capture.isOpened():
                 return
-            # 網路串流由來源端決定速度；檔案與模擬畫面需自行控制播放速度
+            if self.stream.source_type == "file":
+                self._play_file(capture)
+                return
+            # 網路串流由來源端決定速度；模擬畫面需自行控制播放速度
             interval = 0.0
             if self.stream.source_type != "network":
                 fps = capture.get(cv2.CAP_PROP_FPS)
                 interval = 1.0 / (fps if 1.0 <= fps <= 240.0 else DEFAULT_FILE_FPS)
             next_due = time.monotonic()
-            position = 0 if self.stream.source_type == "file" else None
-
             while not self._stop_event.is_set():
                 ok, image = capture.read()
-                if not ok and self.stream.source_type == "file":
-                    capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                    position = 0
-                    ok, image = capture.read()
                 if not ok or image is None:
                     return
-                self._publish(image, position)
-                if position is not None:
-                    position += 1
+                self._publish(image)
                 if interval:
                     # 落後時從現在重新計時，不以快轉方式追趕
                     next_due = max(next_due + interval, time.monotonic())
@@ -230,13 +275,68 @@ class RtspReader:
         finally:
             capture.release()
 
-    def _publish(self, image: np.ndarray, position: int | None) -> None:
-        """以新畫面覆蓋舊畫面，並喚醒等待者。"""
+    def _play_file(self, capture: Capture) -> None:
+        """循環播放影片檔，並執行暫停與跳轉指令。"""
+        fps = capture.get(cv2.CAP_PROP_FPS)
+        fps = fps if 1.0 <= fps <= 240.0 else DEFAULT_FILE_FPS
+        with self._control:
+            self._file_fps = fps
+            self._frame_count = max(0, int(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
+        self._timeline += 1
+        position = 0  # 下一次讀取的影格編號
+        shown: np.ndarray | None = None
+        next_due = time.monotonic()
+
+        while not self._stop_event.is_set():
+            self._wake.clear()  # 必須在讀取指令之前，才不會漏掉剛送達的指令
+            with self._control:
+                target, paused = self._seek_target, self._paused
+            if target is None and paused and shown is not None:
+                self._publish(shown, position - 1, paused=True, repeated=True)
+                self._wake.wait(PAUSED_REFRESH_SECONDS)
+                continue
+
+            if target is not None:
+                capture.set(cv2.CAP_PROP_POS_FRAMES, target)
+                position = target
+                self._timeline += 1
+            ok, image = capture.read()
+            if not ok:
+                capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                position = 0
+                self._timeline += 1
+                ok, image = capture.read()
+            with self._control:
+                self._position = position
+                if self._seek_target == target:  # 讀取期間又有新的跳轉時保留
+                    self._seek_target = None
+            if not ok or image is None:
+                return
+            shown = image
+            self._publish(image, position, paused=paused)
+            position += 1
+            # 落後時從現在重新計時，不以快轉方式追趕
+            next_due = max(next_due + 1.0 / fps, time.monotonic())
+            self._wake.wait(next_due - time.monotonic())
+
+    def _publish(
+        self,
+        image: np.ndarray,
+        position: int | None = None,
+        *,
+        paused: bool = False,
+        repeated: bool = False,
+    ) -> None:
+        """以新畫面覆蓋舊畫面，並喚醒等待者；重送的畫面不計入 FPS。"""
         if self._status is not StreamStatus.CONNECTED:
             logger.info("[%s] 已連線（%s）", self.stream.id, self.stream.safe_url)
             self._status = StreamStatus.CONNECTED
-        self._fps.tick()
+        if not repeated:
+            self._fps.tick()
+        media_time = None if position is None else position / self._file_fps
         with self._new_frame:
             self._seq += 1
-            self._frame = Frame(image, time.time(), self._seq, position)
+            self._frame = Frame(
+                image, time.time(), self._seq, position, media_time, self._timeline, paused
+            )
             self._new_frame.notify_all()
