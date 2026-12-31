@@ -17,12 +17,16 @@ from typing import Any
 import cv2
 import numpy as np
 
+from src.analysis_job import AnalysisJob
 from src.angler import Analysis, AnglerDetector, AnglerView, LiveAngler, load_analysis
 from src.api.ws import EventHub
 from src.capture import FpsCounter, Frame, Playback, RtspReader, StreamStatus
-from src.config import AnglerConfig, AnglerMode, AppConfig, StreamConfig
+from src.config import AnglerConfig, AnglerMode, AppConfig, StreamAnglerConfig, StreamConfig
 from src.events import DetectionEvent, EventStore, RuleEngine, WebhookNotifier
 from src.inference import Detection, Detector, annotate, annotate_anglers
+from src.training.models import ModelRegistry
+from src.training.service import TrainingService, VideoSource
+from src.uploads import UploadedVideo, UploadStore, remove_file
 
 logger = logging.getLogger(__name__)
 
@@ -31,9 +35,17 @@ class AnglerStage:
     """單一串流的釣客分析，可在即時辨識與預先分析之間切換。"""
 
     def __init__(
-        self, stream: StreamConfig, detector: AnglerDetector, config: AnglerConfig
+        self,
+        stream: StreamConfig,
+        detector: AnglerDetector,
+        config: AnglerConfig,
+        is_suspended: Callable[[], bool] = lambda: False,
+        model_id: str | None = None,
     ) -> None:
         assert stream.angler is not None
+        self._is_suspended = is_suspended  # True 時暫停即時辨識，把 CPU 留給預先分析
+        self._suspended = False
+        self._model_id = model_id  # 預先分析檔必須由同一版模型產生
         self.live = LiveAngler(detector, config, stream.id)
         self.replay_error: str | None = None
         self._analysis = self._load(stream)
@@ -62,6 +74,11 @@ class AnglerStage:
             raise ValueError(self.replay_error or f"無法使用的模式：{mode}")
         self._mode = mode
 
+    def use_analysis(self, analysis: Analysis) -> None:
+        """套用剛完成的預先分析，並切換到該模式。"""
+        self._analysis = analysis
+        self.set_mode("replay")
+
     def process(self, frame: Frame) -> tuple[AnglerView, AnglerMode]:
         """取得一張畫面的分析結果與所用模式；只由處理執行緒呼叫。"""
         mode = self._mode
@@ -71,6 +88,12 @@ class AnglerStage:
             self._applied, self._timeline = mode, frame.timeline
         if mode == "replay" and self._analysis is not None:
             return self._analysis.at(frame.position), mode
+        suspended = self._is_suspended()
+        if suspended != self._suspended:  # 暫停期間沒有追蹤，前後的狀態不可混用
+            self.live.reset()
+            self._suspended = suspended
+        if suspended:
+            return AnglerView([], [], []), mode
         now = frame.timestamp if frame.media_time is None else frame.media_time
         return self.live.process(frame.image, now, frame.position), mode
 
@@ -86,7 +109,7 @@ class AnglerStage:
             self.replay_error = f"找不到預先分析檔 {path.name}，請先執行 scripts/analyze_video.py"
         else:
             try:
-                return load_analysis(path, Path(stream.source))
+                return load_analysis(path, Path(stream.source), self._model_id)
             except ValueError as error:
                 self.replay_error = str(error)
                 logger.warning("[%s] %s", stream.id, error)
@@ -105,8 +128,10 @@ class StreamWorker:
         jpeg_quality: int,
         loop: asyncio.AbstractEventLoop,
         angler: AnglerStage | None = None,
+        upload: UploadedVideo | None = None,
     ) -> None:
         self.stream = stream
+        self.upload = upload  # 正在播放的上傳影片；None 代表設定檔中的來源
         self.angler = angler
         self.viewers = 0  # MJPEG 觀看人數；為 0 時略過繪圖與編碼以節省 CPU
         self._detector = detector
@@ -114,10 +139,11 @@ class StreamWorker:
         self._on_event = on_event
         self._jpeg_quality = jpeg_quality
         self._loop = loop
-        self._reader = RtspReader(stream)
+        self._reader = RtspReader(stream, max_side=stream.upload_max_side if upload else None)
         self._fps = FpsCounter()
         self._stop_event = threading.Event()
         self._closing = False
+        self._latest: Frame | None = None
         self._jpeg = b""
         self._jpeg_seq = 0
         self._jpeg_updated = asyncio.Event()
@@ -148,6 +174,19 @@ class StreamWorker:
     ) -> Playback | None:
         """暫停、繼續或跳轉影片；無法控制的來源回傳 None。"""
         return self._reader.control(paused, position_seconds)
+
+    @property
+    def latest_frame(self) -> Frame | None:
+        """最近處理的原始畫面（未畫框）；還沒有畫面時為 None。"""
+        return self._latest
+
+    @property
+    def video_source(self) -> VideoSource:
+        """目前播放的來源，供標註使用。"""
+        is_file = self.stream.source_type == "file"
+        path = Path(self.stream.source) if is_file else None
+        name = self.upload.name if self.upload else path.name if path else self.stream.id
+        return VideoSource(name, path, self.stream.upload_max_side if self.upload else None)
 
     @property
     def jpeg_seq(self) -> int:
@@ -199,6 +238,7 @@ class StreamWorker:
 
     def _process(self, frame: Frame) -> None:
         """偵測、評估規則，並在有人觀看時輸出標註畫面。"""
+        self._latest = frame
         if self.angler is not None:
             self._process_anglers(self.angler, frame)
             return
@@ -280,41 +320,230 @@ def playback_stats(playback: Playback | None) -> dict[str, Any] | None:
     }
 
 
+def upload_stream(stream: StreamConfig, video: UploadedVideo) -> StreamConfig:
+    """將串流的來源換成上傳影片，沿用相同的模型與規則。
+
+    原本的預先分析檔不適用，改用上傳影片自己的，還沒分析過就即時辨識。拍攝地點
+    未知，座標標為示範，避免 WebGIS 端當成真實位置。
+    """
+    return stream.model_copy(update={
+        "url": str(video.path),
+        "location": stream.location.model_copy(update={"is_demo": True}),
+        "angler": StreamAnglerConfig(
+            mode="replay" if video.analysis_path.is_file() else "live",
+            analysis_path=video.analysis_path,
+        ) if stream.angler else None,
+    })
+
+
 class Pipeline:
     """管理所有串流、事件暫存、廣播與通知；必須在 event loop 中建立。"""
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self.started_at = time.monotonic()
-        self.detector = Detector(config.model)
-        anglers: AnglerDetector | None = None
-        if config.angler is not None and any(s.enabled and s.angler for s in config.streams):
+        registry = ModelRegistry(config)
+        active = registry.apply()  # 使用中的模型版本，沒有時即為設定檔中的模型
+        self.detector = Detector(active.model)
+        self._anglers: AnglerDetector | None = None
+        self.training: TrainingService | None = None
+        if config.angler and active.angler and any(s.enabled and s.angler for s in config.streams):
             cv2.setNumThreads(1)  # 光流的影像小，多執行緒反而與推論搶 CPU
-            anglers = AnglerDetector(
-                self.detector, Detector(config.angler.rod_model), config.angler
+            self._anglers = AnglerDetector(
+                self.detector, Detector(active.angler.rod_model), config.angler
             )
+            self.training = TrainingService(config, registry)
         self.store = EventStore(config.events.max_history)
         self.hub = EventHub()
         webhook_url = config.events.webhook_url
         self._notifier = WebhookNotifier(str(webhook_url) if webhook_url else None)
         self._stats_task: asyncio.Task[None] | None = None
-        loop = asyncio.get_running_loop()
+        self._loop = asyncio.get_running_loop()
+        self._streams = {stream.id: stream for stream in config.streams if stream.enabled}
+        self.uploads = {
+            stream.id: UploadStore(config.uploads.dir / stream.id)
+            for stream in self._streams.values()
+            if stream.angler or not config.model.mock_mode  # 模擬偵測框與上傳內容無關，不開放
+        }
+        self._jobs: dict[str, AnalysisJob] = {}  # 每路串流最近一次的預先分析
+        self._changing_models = asyncio.Lock()
+        self._switching = {stream_id: asyncio.Lock() for stream_id in self._streams}
         self.workers: dict[str, StreamWorker] = {
-            stream.id: StreamWorker(
-                stream=stream,
-                detector=self.detector,
-                rules=RuleEngine(stream, config.events.cooldown_seconds),
-                on_event=self._handle_event,
-                jpeg_quality=config.server.jpeg_quality,
-                loop=loop,
-                angler=(
-                    AnglerStage(stream, anglers, config.angler)
-                    if stream.angler and anglers and config.angler
-                    else None
-                ),
+            stream_id: self._create_worker(stream_id) for stream_id in self._streams
+        }
+
+    def _create_worker(self, stream_id: str, upload: UploadedVideo | None = None) -> StreamWorker:
+        """建立尚未啟動的處理執行緒，播放設定檔中的來源或上傳影片。"""
+        config = self.config
+        stream = self._streams[stream_id]
+        if upload is not None:
+            stream = upload_stream(stream, upload)
+        stage = (
+            AnglerStage(
+                stream, self._anglers, config.angler, lambda: self.analyzing, self._model_id
             )
-            for stream in config.streams
-            if stream.enabled
+            if stream.angler and self._anglers and config.angler
+            else None
+        )
+        if upload is not None and stage is not None and "replay" not in stage.modes:
+            remove_file(upload.analysis_path)  # 檔案損壞或不存在，讓使用者可以重新分析
+        return StreamWorker(
+            stream=stream,
+            detector=self.detector,
+            rules=RuleEngine(
+                stream,
+                config.events.cooldown_seconds,
+                source_name=upload.name if upload else None,
+            ),
+            on_event=self._handle_event,
+            jpeg_quality=config.server.jpeg_quality,
+            loop=self._loop,
+            angler=stage,
+            upload=upload,
+        )
+
+    async def play_new_upload(self, stream_id: str, video: UploadedVideo) -> None:
+        """改播新上傳的影片，並刪除被取代的舊影片。"""
+        async with self._switching[stream_id]:
+            previous = self.uploads[stream_id].commit(video)
+            job = self._jobs.pop(stream_id, None)
+            if job is not None:
+                job.cancel()
+            await self._switch(stream_id, video)
+        # 舊影片停止播放與分析後才能刪除；分析收尾需要同一把鎖，因此在鎖外等待
+        if job is not None:
+            await job.wait()
+        if previous is not None:
+            await asyncio.to_thread(previous.remove)
+
+    async def select_source(self, stream_id: str, use_upload: bool) -> None:
+        """在設定檔中的來源與上傳影片之間切換；沒有上傳影片時拋出 ValueError。"""
+        async with self._switching[stream_id]:
+            store = self.uploads.get(stream_id)
+            video = store.current if store and use_upload else None
+            if use_upload and video is None:
+                raise ValueError("還沒有上傳影片")
+            if self.workers[stream_id].upload != video:
+                await self._switch(stream_id, video)
+
+    async def _switch(self, stream_id: str, upload: UploadedVideo | None) -> None:
+        """以新的處理執行緒取代舊的，並等舊的釋放影片檔。"""
+        worker = await asyncio.to_thread(self._create_worker, stream_id, upload)
+        old, self.workers[stream_id] = self.workers[stream_id], worker
+        worker.start()
+        old.close_viewers()
+        await asyncio.to_thread(old.stop)
+
+    @property
+    def _model_id(self) -> str | None:
+        return self.training.registry.active if self.training else None
+
+    async def use_models(self, version_id: str | None) -> None:
+        """改用另一個模型版本，影片從頭播放；無法切換時拋出 ValueError，維持原本的模型。
+
+        上傳影片的預先分析檔由舊模型產生，切換後會刪除，需要重新分析。
+        """
+        training, angler = self.training, self.config.angler
+        if training is None or angler is None:
+            raise ValueError("目前的設定檔沒有釣客分析")
+        async with self._changing_models:
+            if self.analyzing:
+                raise ValueError("預先分析或其他工作正在執行，請等它完成再切換模型")
+            registry = training.registry
+            if version_id == registry.active:
+                return
+            chosen = registry.apply(version_id, original=version_id is None)
+            assert chosen.angler is not None
+            try:
+                people = await asyncio.to_thread(Detector, chosen.model)
+                rods = await asyncio.to_thread(Detector, chosen.angler.rod_model)
+            except Exception as error:  # ONNX Runtime 的例外沒有共同的公開類別
+                logger.exception("無法載入模型版本 %s", version_id)
+                raise ValueError("無法載入這個模型版本") from error
+            if self.analyzing:  # 載入期間可能有人開始分析，其結果會標錯版本
+                raise ValueError("預先分析正在執行，請等它完成再切換模型")
+            registry.set_active(version_id)
+            self.detector = people
+            self._anglers = AnglerDetector(people, rods, angler)
+            for stream_id in self._streams:
+                async with self._switching[stream_id]:
+                    await self._switch(stream_id, self.workers[stream_id].upload)
+
+    @property
+    def analyzing(self) -> bool:
+        """是否有預先分析、挑選標註畫面或驗證正在執行。"""
+        if self.training is not None and self.training.busy:
+            return True
+        return any(job.running for job in tuple(self._jobs.values()))
+
+    def start_analysis(self, stream_id: str) -> None:
+        """在背景預先分析上傳影片；無法開始時拋出 ValueError。
+
+        一次只執行一個，期間所有串流暫停即時辨識，避免互搶 CPU 而兩邊都變慢。
+        """
+        store = self.uploads.get(stream_id)
+        video = store.current if store else None
+        angler = self.config.angler
+        if angler is None or self._anglers is None or self._streams[stream_id].angler is None:
+            raise ValueError("此串流未啟用釣客分析")
+        if video is None:
+            raise ValueError("還沒有上傳影片")
+        if video.analysis_path.is_file():
+            raise ValueError("這支影片已經分析過")
+        if self.analyzing:
+            raise ValueError("已有其他工作正在執行，請稍候")
+        job = AnalysisJob(
+            video, self._anglers, angler, self._streams[stream_id].upload_max_side, self._model_id
+        )
+        self._jobs[stream_id] = job
+        job.start(lambda analysis: self._finish_analysis(stream_id, job, analysis))
+
+    async def cancel_analysis(self, stream_id: str) -> None:
+        """取消執行中的預先分析；沒有執行中的分析時不做任何事。"""
+        job = self._jobs.get(stream_id)
+        if job is not None and job.running:
+            job.cancel()
+            await job.wait()
+
+    async def _finish_analysis(
+        self, stream_id: str, job: AnalysisJob, analysis: Analysis
+    ) -> None:
+        """分析完成且影片仍在播放時，立即改用分析結果。"""
+        async with self._switching[stream_id]:  # 避免與切換來源交錯而漏掉
+            worker = self.workers[stream_id]
+            if not job.cancelled and worker.upload == job.video and worker.angler:
+                worker.angler.use_analysis(analysis)
+
+    def _analysis_stats(self, stream_id: str, video: UploadedVideo | None) -> dict[str, Any] | None:
+        """上傳影片的預先分析狀態；不適用時為 None。"""
+        if video is None or self._streams[stream_id].angler is None:
+            return None
+        job = self._jobs.get(stream_id)
+        if job is not None and job.running:
+            remaining = job.remaining_seconds
+            return {
+                "state": "running",
+                "progress": round(job.progress, 3),
+                "remaining_seconds": None if remaining is None else round(remaining),
+                "error": None,
+            }
+        return {
+            "state": "done" if video.analysis_path.is_file() else "idle",
+            "progress": None,
+            "remaining_seconds": None,
+            "error": job.error if job else None,
+        }
+
+    def source_stats(self, stream_id: str) -> dict[str, Any]:
+        """影片來源的 API 格式。"""
+        store = self.uploads.get(stream_id)
+        upload = store.current if store else None
+        return {
+            "active": "upload" if self.workers[stream_id].upload else "default",
+            "default_type": self._streams[stream_id].source_type,
+            "upload": {"id": upload.id, "name": upload.name} if upload else None,
+            "analysis": self._analysis_stats(stream_id, upload),
+            "max_upload_mb": self.config.uploads.max_size_mb if store else None,
         }
 
     def start(self) -> None:
@@ -335,6 +564,9 @@ class Pipeline:
         if self._stats_task is not None:
             self._stats_task.cancel()
             await asyncio.gather(self._stats_task, return_exceptions=True)
+        if self.training is not None:
+            await self.training.cancel()
+        await asyncio.gather(*(self.cancel_analysis(stream_id) for stream_id in self._streams))
         await asyncio.gather(*(asyncio.to_thread(w.stop) for w in self.workers.values()))
         await self._notifier.stop()
 
@@ -354,6 +586,7 @@ class Pipeline:
                     "fps": round(worker.fps, 1),
                     "capture_fps": round(worker.capture_fps, 1),
                     "playback": playback_stats(worker.playback),
+                    "source": self.source_stats(worker.stream.id),
                     **angler_stats(worker),
                 }
                 for worker in self.workers.values()

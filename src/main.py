@@ -13,7 +13,7 @@ from types import FrameType
 import uvicorn
 from fastapi import FastAPI
 
-from src.api import routes, ws
+from src.api import routes, training, ws
 from src.config import AppConfig, load_config
 from src.pipeline import Pipeline
 
@@ -78,6 +78,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     app = FastAPI(title="RTSP ONNX Vision MVP", version="0.1.0", lifespan=lifespan)
     app.include_router(routes.router)
+    app.include_router(training.router)
     app.include_router(ws.router)
     return app
 

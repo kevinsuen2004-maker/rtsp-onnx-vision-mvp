@@ -22,6 +22,7 @@ htmlcov/
 /models/
 /analysis/
 /samples/
+/uploads/
 *.mp4
 *.avi
 *.mkv
@@ -32,3 +33,11 @@ htmlcov/
 .vscode/
 .DS_Store
 *.log
+
+# 標註與訓練（含影片畫面與權重）
+/labeling/
+/weights/
+*-dataset*.zip
+*-training-*.zip
+*-weights*.zip
+*-result-*.zip

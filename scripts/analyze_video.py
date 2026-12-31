@@ -18,6 +18,7 @@ from src.angler import AnglerDetector, save_analysis  # noqa: E402
 from src.angler.replay import analyze_video  # noqa: E402
 from src.config import load_config  # noqa: E402
 from src.inference import Detector  # noqa: E402
+from src.training.models import ModelRegistry  # noqa: E402
 
 
 def main() -> None:
@@ -28,6 +29,8 @@ def main() -> None:
     args = parser.parse_args()
 
     config = load_config(args.config)
+    registry = ModelRegistry(config)
+    config = registry.apply()  # 使用網頁上目前啟用的模型版本
     candidates = [s for s in config.streams if s.angler and args.stream in (None, s.id)]
     if config.angler is None or len(candidates) != 1:
         parser.error("找不到唯一的釣客分析串流，請確認設定檔或以 --stream 指定")
@@ -47,7 +50,7 @@ def main() -> None:
         print(f"\r分析中 {100 * done // max(total, 1)}%", end="", flush=True)
 
     started = time.perf_counter()
-    analysis = analyze_video(video, detector, config.angler, show)
+    analysis = analyze_video(video, detector, config.angler, show, model_id=registry.active)
     save_analysis(analysis, stream.angler.analysis_path)
     print(f"\r完成：{len(analysis.frames)} 格，耗時 {time.perf_counter() - started:.1f} 秒")
     print(f"已儲存：{stream.angler.analysis_path}")

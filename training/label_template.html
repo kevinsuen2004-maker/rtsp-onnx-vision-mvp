@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>標註修正工具</title>
+<style>
+  :root { color-scheme: dark; --line: #2b3640; --muted: #93a4b3; --accent: #4cc2ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: grid; grid-template: auto 1fr auto / 190px 1fr 270px;
+         background: #0f1419; color: #e6edf3; font: 15px/1.5 "Microsoft JhengHei", "Noto Sans TC", sans-serif; }
+  header, footer { grid-column: 1 / -1; display: flex; gap: 10px; align-items: center; padding: 8px 14px; }
+  header { border-bottom: 1px solid var(--line); }
+  footer { border-top: 1px solid var(--line); min-height: 42px; color: var(--muted); }
+  h1 { font-size: 16px; margin: 0; }
+  .grow { flex: 1; }
+  button { font: inherit; color: inherit; background: #1c2630; border: 1px solid var(--line);
+           border-radius: 6px; padding: 5px 12px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  a.back { color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; text-decoration: none; }
+  a.back:hover { border-color: var(--accent); }
+  [hidden] { display: none !important; }
+  button.primary { background: #0b63a5; border-color: #0b63a5; }
+  button.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  #list { overflow-y: auto; border-right: 1px solid var(--line); padding: 8px; }
+  #list button { display: flex; width: 100%; margin-bottom: 4px; justify-content: space-between; }
+  #list .done { color: #6ddc8b; }
+  #stage { position: relative; overflow: hidden; }
+  canvas { position: absolute; inset: 0; cursor: crosshair; }
+  aside { border-left: 1px solid var(--line); padding: 12px; overflow-y: auto; }
+  aside h2 { font-size: 14px; margin: 14px 0 6px; color: var(--muted); }
+  aside h2:first-child { margin-top: 0; }
+  #classes button { width: 100%; text-align: left; margin-bottom: 4px; }
+  .dot { display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 8px; }
+  ul { margin: 0; padding-left: 18px; }
+  li { margin-bottom: 5px; }
+  kbd { background: #26323d; border-radius: 4px; padding: 0 6px; font: inherit; font-size: 13px; }
+  #message.warn { color: #ffc46b; }
+  #message.ok { color: #6ddc8b; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1><span id="progress"></span><span class="grow"></span>
+  <input type="file" id="file" accept=".zip" hidden>
+  <a class="back" id="back" href="/retrain" hidden>回到重訓流程</a>
+  <button id="load">載入先前的訓練包</button>
+  <button id="export" class="primary">匯出訓練包</button>
+</header>
+<nav id="list" aria-label="畫面清單"></nav>
+<main id="stage"><canvas id="canvas"></canvas></main>
+<aside>
+  <h2>新框的類別（也可改選取中的框）</h2>
+  <div id="classes"></div>
+  <h2>這張畫面</h2>
+  <button id="done" class="primary">確認完成，下一張（Enter）</button>
+  <p><button id="reset">還原成初步的框</button></p>
+  <h2>怎麼修</h2>
+  <ul>
+    <li><b>實線框</b>：會用來訓練。框錯了，點一下再按 <kbd>Delete</kbd>。</li>
+    <li><b>虛線框</b>：模型不確定。是對的就點一下變實線，不對就不用管。</li>
+    <li><b>漏掉的</b>：在空白處按住左鍵拖出新框。</li>
+    <li><b>位置不準</b>：點選後拖曳框，或拖四個角。</li>
+  </ul>
+  <h2>按鍵</h2>
+  <ul>
+    <li>滾輪：放大、縮小</li>
+    <li>按住右鍵拖曳：移動畫面</li>
+    <li><kbd>Shift</kbd>＋拖曳：在別的框上畫新框</li>
+    <li><kbd>←</kbd> <kbd>→</kbd>：上一張、下一張</li>
+    <li><kbd>Ctrl</kbd>＋<kbd>Z</kbd>：復原</li>
+    <li><kbd>F</kbd>：整張畫面</li>
+    <li>按住 <kbd>H</kbd>：暫時隱藏框</li>
+  </ul>
+</aside>
+<footer><span id="message" role="status"></span></footer>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+"use strict";
+const DATA = JSON.parse(document.getElementById("data").textContent);
+const COLORS = ["#ffe14d", "#4d9dff", "#ff7ad9", "#6ddc8b", "#ff9d4d", "#b48cff"];
+const HANDLE = 7;          // 角落控制點的半徑（螢幕像素）
+const MIN_SIZE = 3;        // 小於此大小（影像像素）的框視為誤觸
+const STORE = "label-tool:" + DATA.id;
+const $ = (id) => document.getElementById(id);
+const canvas = $("canvas"), ctx = canvas.getContext("2d");
+
+let current = 0, selected = -1, activeClass = 0, hidden = false;
+let view = { k: 1, x: 0, y: 0 }, drag = null, undo = [];
+const images = DATA.frames.map((f) => { const i = new Image(); i.src = f.url ?? "data:image/jpeg;base64," + f.jpeg; i.onload = draw; return i; });
+const initial = () => DATA.frames.map((f) => ({ done: false, boxes: f.boxes.map((b) => ({ ...b })) }));
+let state = initial();
+let storageWorks = true;
+const SERVER = DATA.save_url;   // 有值代表由平台開啟，標註直接存到伺服器
+if (SERVER) state = DATA.state;
+else try {
+  const saved = JSON.parse(localStorage.getItem(STORE));
+  if (Array.isArray(saved) && saved.length === state.length) state = saved;
+} catch { /* 沒有可用的紀錄，從初步的框開始 */ }
+
+const frame = () => DATA.frames[current];
+const boxes = () => state[current].boxes;
+
+function say(text, kind = "") { $("message").textContent = text; $("message").className = kind; }
+
+const dirty = new Set();         // 尚未送到伺服器的畫面
+let saveTimer = 0, sending = null;
+function pushSoon(delay = 400) { clearTimeout(saveTimer); saveTimer = setTimeout(push, delay); }
+async function push() {
+  if (!dirty.size) return;
+  if (sending) return pushSoon();  // 依序送出，較舊的內容才不會蓋掉較新的
+  const sent = [...dirty];
+  dirty.clear();
+  const body = JSON.stringify({ frames: Object.fromEntries(sent.map((i) => [DATA.frames[i].file, state[i]])) });
+  sending = fetch(SERVER, { method: "PUT", headers: { "Content-Type": "application/json" }, body, keepalive: body.length < 60000 });
+  try {
+    const response = await sending;
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!dirty.size) say(state.every((s) => s.done) ? "全部完成並已儲存，請按右上角「回到重訓流程」。" : "已儲存。", "ok");
+  } catch {
+    sent.forEach((i) => dirty.add(i));
+    say("還沒有儲存：無法連到服務，會自動重試。請先不要關閉這個分頁。", "warn");
+    pushSoon(3000);
+  } finally { sending = null; }
+}
+if (SERVER) {
+  addEventListener("pagehide", push);
+  addEventListener("beforeunload", (e) => { if (dirty.size || sending) { push(); e.preventDefault(); } });
+}
+
+function save(index = current) {
+  if (SERVER) { dirty.add(index); return pushSoon(); }
+  try { localStorage.setItem(STORE, JSON.stringify(state)); storageWorks = true; }
+  catch { storageWorks = false; say("瀏覽器無法自動儲存進度，請在關閉前按「匯出訓練包」備份。", "warn"); }
+}
+function remember() {
+  undo.push({ frame: current, value: JSON.stringify(state[current]) });
+  if (undo.length > 200) undo.shift();
+}
+function changed(index = current) { save(index); render(); }
+
+function fit() {
+  const f = frame(), pad = 12;
+  view.k = Math.min((canvas.clientWidth - 2 * pad) / f.width, (canvas.clientHeight - 2 * pad) / f.height);
+  view.x = (canvas.clientWidth - f.width * view.k) / 2;
+  view.y = (canvas.clientHeight - f.height * view.k) / 2;
+  draw();
+}
+function go(index) {
+  if (index < 0 || index >= state.length) return;
+  current = index; selected = -1; drag = null; fit(); render();
+  $("list").children[index].scrollIntoView({ block: "nearest" });
+}
+
+function draw() {
+  const ratio = devicePixelRatio || 1;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+  const image = images[current];
+  if (!image.complete) return;
+  ctx.imageSmoothingEnabled = view.k < 3;
+  ctx.drawImage(image, view.x, view.y, frame().width * view.k, frame().height * view.k);
+  if (hidden) return;
+  boxes().forEach((b, i) => {
+    const x = b.x1 * view.k + view.x, y = b.y1 * view.k + view.y;
+    const w = (b.x2 - b.x1) * view.k, h = (b.y2 - b.y1) * view.k;
+    ctx.setLineDash(b.pending ? [5, 4] : []);
+    ctx.lineWidth = i === selected ? 3 : 2;
+    ctx.strokeStyle = COLORS[b.c % COLORS.length];
+    ctx.strokeRect(x, y, w, h);
+    ctx.setLineDash([]);
+    if (i === selected) {
+      ctx.fillStyle = "#fff";
+      for (const [cx, cy] of [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]) ctx.fillRect(cx - 3, cy - 3, 6, 6);
+    }
+  });
+}
+
+function render() {
+  const done = state.filter((s) => s.done).length;
+  $("progress").textContent = `已完成 ${done} / ${state.length} 張`
+    + (DATA.waiting ? `（開啟時另有 ${DATA.waiting} 張還在畫框，完成後重新整理就會出現）` : "");
+  $("list").replaceChildren(...state.map((s, i) => {
+    const button = document.createElement("button");
+    const time = document.createElement("span"), mark = document.createElement("span");
+    time.textContent = `${i + 1}. ${DATA.frames[i].time.toFixed(1)} 秒`;
+    mark.textContent = ({ val: "驗證 ", gap: "不使用 " }[DATA.frames[i].split] ?? "") + (DATA.frames[i].flagged ? "⚑ " : "") + (s.done ? "✓" : "");
+    if (s.done) button.className = "done";
+    if (i === current) button.classList.add("on");
+    button.append(time, mark);
+    button.onclick = () => { go(i); button.blur(); };
+    return button;
+  }));
+  [...$("classes").children].forEach((b, i) => b.classList.toggle("on", i === (boxes()[selected]?.c ?? activeClass)));
+  draw();
+}
+
+const toImage = (e) => {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left - view.x) / view.k, y: (e.clientY - r.top - view.y) / view.k };
+};
+const clampX = (v) => Math.max(0, Math.min(frame().width, v));
+const clampY = (v) => Math.max(0, Math.min(frame().height, v));
+
+function cornerAt(p) {
+  const b = boxes()[selected];
+  if (!b) return null;
+  const near = HANDLE / view.k;
+  for (const cx of ["x1", "x2"]) for (const cy of ["y1", "y2"])
+    if (Math.abs(p.x - b[cx]) <= near && Math.abs(p.y - b[cy]) <= near) return [cx, cy];
+  return null;
+}
+function boxAt(p) {   // 重疊時選最小的框
+  let best = -1, area = Infinity;
+  boxes().forEach((b, i) => {
+    const m = 3 / view.k;
+    if (p.x < b.x1 - m || p.x > b.x2 + m || p.y < b.y1 - m || p.y > b.y2 + m) return;
+    const a = (b.x2 - b.x1) * (b.y2 - b.y1);
+    if (a < area) { area = a; best = i; }
+  });
+  return best;
+}
+
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+canvas.addEventListener("pointerdown", (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  const p = toImage(e);
+  if (e.button === 2 || e.button === 1) { drag = { kind: "pan", sx: e.clientX, sy: e.clientY, x: view.x, y: view.y }; return; }
+  if (e.button !== 0 || hidden) return;
+  const corner = e.shiftKey ? null : cornerAt(p);
+  const hit = e.shiftKey ? -1 : boxAt(p);
+  if (corner) { remember(); drag = { kind: "resize", corner }; return; }
+  if (hit >= 0) {
+    remember();
+    selected = hit;
+    const b = boxes()[hit], accepted = !!b.pending;
+    b.pending = false;
+    drag = { kind: "move", start: p, from: { ...b }, touched: accepted };
+    render();
+    return;
+  }
+  selected = -1;
+  drag = { kind: "new", start: p, box: null };
+  render();
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  const p = toImage(e);
+  if (drag.kind === "pan") { view.x = drag.x + e.clientX - drag.sx; view.y = drag.y + e.clientY - drag.sy; return draw(); }
+  if (drag.kind === "resize") {
+    const b = boxes()[selected];
+    b[drag.corner[0]] = clampX(p.x); b[drag.corner[1]] = clampY(p.y);
+    return draw();
+  }
+  if (drag.kind === "move") {
+    const b = boxes()[selected], f = drag.from;
+    if (Math.hypot(p.x - drag.start.x, p.y - drag.start.y) * view.k > 3) drag.touched = true;
+    if (!drag.touched) return;
+    const dx = Math.max(-f.x1, Math.min(frame().width - f.x2, p.x - drag.start.x));
+    const dy = Math.max(-f.y1, Math.min(frame().height - f.y2, p.y - drag.start.y));
+    Object.assign(b, { x1: f.x1 + dx, x2: f.x2 + dx, y1: f.y1 + dy, y2: f.y2 + dy });
+    return draw();
+  }
+  if (!drag.box) {
+    if (Math.hypot(p.x - drag.start.x, p.y - drag.start.y) * view.k < 4) return;
+    remember();
+    drag.box = { c: activeClass, x1: 0, y1: 0, x2: 0, y2: 0, pending: false };
+    boxes().push(drag.box);
+    selected = boxes().length - 1;
+  }
+  Object.assign(drag.box, { x1: clampX(Math.min(p.x, drag.start.x)), x2: clampX(Math.max(p.x, drag.start.x)),
+                            y1: clampY(Math.min(p.y, drag.start.y)), y2: clampY(Math.max(p.y, drag.start.y)) });
+  draw();
+});
+function endDrag() {
+  if (!drag) return;
+  const kind = drag.kind, touched = drag.touched;
+  drag = null;
+  if (kind === "pan") return;
+  if (kind === "move" && !touched) { undo.pop(); return render(); }
+  const b = boxes()[selected];
+  if (b) {
+    [b.x1, b.x2] = [Math.min(b.x1, b.x2), Math.max(b.x1, b.x2)];
+    [b.y1, b.y2] = [Math.min(b.y1, b.y2), Math.max(b.y1, b.y2)];
+    if (b.x2 - b.x1 < MIN_SIZE || b.y2 - b.y1 < MIN_SIZE) { state[current] = JSON.parse(undo.pop().value); selected = -1; }
+  }
+  changed();
+}
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const r = canvas.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+  const k = Math.max(0.2, Math.min(20, view.k * Math.exp(-e.deltaY * 0.0015)));
+  view.x = mx - (mx - view.x) * k / view.k;
+  view.y = my - (my - view.y) * k / view.k;
+  view.k = k;
+  draw();
+}, { passive: false });
+
+function pickClass(index) {
+  activeClass = index;
+  const b = boxes()[selected];
+  if (b && b.c !== index) { remember(); b.c = index; save(); }
+  render();
+}
+function finish() {
+  remember();
+  state[current].done = true;
+  changed();
+  const next = state.findIndex((s, i) => i > current && !s.done);
+  const any = next >= 0 ? next : state.findIndex((s) => !s.done);
+  if (any >= 0) go(any);
+  else say(SERVER ? "全部完成，正在儲存。" : "全部完成，請按右上角的「匯出訓練包」。", "ok");
+}
+function undoLast() {
+  const last = undo.pop();
+  if (!last) return;
+  state[last.frame] = JSON.parse(last.value);
+  if (last.frame !== current) go(last.frame);
+  selected = -1;
+  changed();
+}
+
+addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey) { if (e.key.toLowerCase() === "z") { e.preventDefault(); undoLast(); } return; }
+  const n = Number(e.key);
+  if (n >= 1 && n <= DATA.classes.length) return pickClass(n - 1);
+  switch (e.key) {
+    case "Delete": case "Backspace":
+      if (selected >= 0) { remember(); boxes().splice(selected, 1); selected = -1; changed(); }
+      e.preventDefault(); break;
+    case "ArrowLeft": go(current - 1); e.preventDefault(); break;
+    case "ArrowRight": go(current + 1); e.preventDefault(); break;
+    case "Enter": if (e.target.tagName !== "BUTTON") { finish(); e.preventDefault(); } break;
+    case "Escape": selected = -1; render(); break;
+    case "f": case "F": fit(); break;
+    case "h": case "H": if (!hidden) { hidden = true; draw(); } break;
+  }
+});
+addEventListener("keyup", (e) => { if (e.key.toLowerCase() === "h") { hidden = false; draw(); } });
+addEventListener("blur", () => { hidden = false; draw(); });
+
+// ---- 匯出與載入 ----
+const CRC = Uint32Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n; });
+function crc32(bytes) { let c = ~0; for (const b of bytes) c = CRC[(c ^ b) & 255] ^ (c >>> 8); return ~c >>> 0; }
+
+function makeZip(files) {   // 影像已是 JPEG，不再壓縮
+  const parts = [], central = [];
+  let offset = 0;
+  for (const [name, data] of files) {
+    const path = new TextEncoder().encode(name), crc = crc32(data);
+    const fields = (view, at) => {
+      view.setUint16(at, 20, true); view.setUint16(at + 2, 0x0800, true); view.setUint16(at + 8, 0x21, true);
+      view.setUint32(at + 10, crc, true); view.setUint32(at + 14, data.length, true);
+      view.setUint32(at + 18, data.length, true); view.setUint16(at + 22, path.length, true);
+    };
+    const local = new DataView(new ArrayBuffer(30)); local.setUint32(0, 0x04034b50, true); fields(local, 4);
+    const entry = new DataView(new ArrayBuffer(46)); entry.setUint32(0, 0x02014b50, true);
+    entry.setUint16(4, 20, true); fields(entry, 6); entry.setUint32(42, offset, true);
+    parts.push(local.buffer, path, data);
+    central.push(entry.buffer, path);
+    offset += 30 + path.length + data.length;
+  }
+  const size = central.reduce((n, p) => n + p.byteLength, 0);
+  const end = new DataView(new ArrayBuffer(22)); end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+  end.setUint32(12, size, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end.buffer], { type: "application/zip" });
+}
+
+function exportZip() {
+  const picked = DATA.frames.map((f, i) => ({ f, s: state[i] })).filter(({ s }) => s.done);
+  if (!picked.length) return say("還沒有完成的畫面。修好一張後按「確認完成」，再匯出。", "warn");
+  const text = (value) => new TextEncoder().encode(value);
+  const files = [["dataset.json", text(JSON.stringify({
+    format: 1, id: DATA.id, name: DATA.name, source: DATA.source, classes: DATA.classes,
+    frames: picked.map(({ f }) => ({ file: f.file, time: f.time, split: f.split, width: f.width, height: f.height })),
+  }, null, 1))], ["progress.json", text(JSON.stringify({ id: DATA.id, state }))]];
+  for (const { f, s } of picked) {
+    files.push([`images/${f.file}.jpg`, Uint8Array.from(atob(f.jpeg), (c) => c.charCodeAt(0))]);
+    files.push([`labels/${f.file}.txt`, text(s.boxes.filter((b) => !b.pending).map((b) => [b.c,
+      ((b.x1 + b.x2) / 2 / f.width).toFixed(6), ((b.y1 + b.y2) / 2 / f.height).toFixed(6),
+      ((b.x2 - b.x1) / f.width).toFixed(6), ((b.y2 - b.y1) / f.height).toFixed(6)].join(" ")).join("\n"))]);
+  }
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(makeZip(files));
+  link.download = `${DATA.name}-dataset.zip`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  const lacks = ["train", "val"].filter((k) => !picked.some(({ f }) => f.split === k));
+  if (lacks.length) say(`已匯出 ${picked.length} 張，但還缺「${lacks[0] === "val" ? "驗證" : "訓練"}」畫面，這樣還不能訓練。`, "warn");
+  else say(`已匯出 ${picked.length} 張到「下載」資料夾：${link.download}`, "ok");
+}
+
+async function loadZip(file) {
+  const buffer = await file.arrayBuffer(), view = new DataView(buffer);
+  for (let at = 0; at + 30 < buffer.byteLength && view.getUint32(at, true) === 0x04034b50;) {
+    const size = view.getUint32(at + 18, true), length = view.getUint16(at + 26, true);
+    const start = at + 30 + length + view.getUint16(at + 28, true);
+    if (new TextDecoder().decode(new Uint8Array(buffer, at + 30, length)) === "progress.json") {
+      const saved = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, start, size)));
+      if (saved.id !== DATA.id || saved.state.length !== state.length) break;
+      state = saved.state; undo = []; selected = -1; changed();
+      return say("已載入先前的進度。", "ok");
+    }
+    at = start + size;
+  }
+  say("這個檔案不是由這份標註工具匯出的。", "warn");
+}
+
+DATA.classes.forEach((name, i) => {
+  const button = document.createElement("button"), dot = document.createElement("span");
+  dot.className = "dot"; dot.style.background = COLORS[i % COLORS.length];
+  button.append(dot, `${i + 1}. ${DATA.labels[i]}`);
+  button.onclick = () => { pickClass(i); button.blur(); };
+  $("classes").append(button);
+});
+$("title").textContent = `標註修正：${DATA.name}`;
+$("done").onclick = () => { finish(); $("done").blur(); };
+$("reset").onclick = () => { remember(); state[current] = initial()[current]; selected = -1; changed(); $("reset").blur(); };
+$("export").onclick = () => { exportZip(); $("export").blur(); };
+$("load").onclick = () => $("file").click();
+$("file").onchange = async (e) => { if (e.target.files[0]) await loadZip(e.target.files[0]); e.target.value = ""; };
+new ResizeObserver(() => {
+  const ratio = devicePixelRatio || 1;
+  canvas.width = $("stage").clientWidth * ratio; canvas.height = $("stage").clientHeight * ratio;
+  canvas.style.width = $("stage").clientWidth + "px"; canvas.style.height = $("stage").clientHeight + "px";
+  fit();
+}).observe($("stage"));
+render();
+if (SERVER) { $("load").hidden = $("export").hidden = true; $("back").hidden = false; }
+const first = state.findIndex((s) => !s.done);
+if (SERVER && first > 0) go(first);
+say(SERVER ? "修改會自動儲存。" : "進度會自動存在這個瀏覽器。");
+</script>
+</body>
+</html>
