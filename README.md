@@ -243,6 +243,10 @@ pytest
 
 本 MVP 不含資料庫、帳號權限、錄影回放與跨畫面的身分識別。服務沒有身分驗證，請勿直接暴露於公開網路。
 
+## 重新訓練模型
+
+影片標註、Google Colab 訓練與換上新模型的步驟，見 [`training/README.md`](training/README.md)。
+
 ## 授權注意
 
 Ultralytics YOLOv8 的程式碼與預訓練權重採 AGPL-3.0 或商業授權。用於閉源的商業交付前，請先確認[授權條款](https://www.ultralytics.com/license)。
