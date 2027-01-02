@@ -48,7 +48,16 @@
     max-width: 100%; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px;
     background: var(--panel); color: var(--text); font: inherit;
   }
-  select:focus-visible { outline: 2px solid var(--roi); outline-offset: 2px; }
+  select:focus-visible, .upload:focus-visible { outline: 2px solid var(--roi); outline-offset: 2px; }
+  #source-picker { width: auto; max-width: min(100%, 280px); text-overflow: ellipsis; }
+  .upload {
+    padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel);
+    color: var(--text); font: inherit; font-variant-numeric: tabular-nums; cursor: pointer;
+  }
+  .upload:hover { border-color: var(--muted); }
+  .upload:disabled { color: var(--muted); cursor: default; }
+  .upload-error { margin: -4px 0 12px; color: var(--bad); }
+  .analysis-note { margin: -4px 0 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .screen {
     position: relative; display: grid; place-items: center; aspect-ratio: 16 / 9; overflow: hidden;
     background: #000; border: 1px solid var(--line); border-radius: 6px;
@@ -117,9 +126,15 @@
   <section aria-label="即時影像">
     <div class="bar">
       <select id="picker" aria-label="選擇攝影機"></select>
+      <select id="source-picker" aria-label="影片來源" hidden></select>
       <select id="mode-picker" aria-label="辨識方式" hidden></select>
+      <button type="button" class="upload" id="analyze" hidden>開始預先分析</button>
+      <button type="button" class="upload" id="upload" hidden>上傳影片</button>
+      <input type="file" id="upload-file" accept="video/mp4,.mp4" hidden>
       <span class="state" id="stream-state">讀取中</span>
     </div>
+    <p class="upload-error" id="upload-error" role="alert" hidden></p>
+    <p class="analysis-note" id="analysis-note" hidden></p>
     <div class="screen">
       <p id="notice">正在載入影像</p>
       <img id="video" alt="標註偵測框的即時影像" hidden>
@@ -156,6 +171,7 @@ const LABELS = {
   person: "行人", angler: "疑似釣客", bicycle: "自行車", car: "汽車", motorcycle: "機車", bus: "公車", truck: "卡車",
 };
 const MODES = { live: "即時辨識", replay: "預先分析" };
+const DEFAULT_SOURCES = { file: "範例影片", network: "攝影機", mock: "模擬畫面" };
 const STATES = {
   connected: ["影像連線正常", "ok"],
   connecting: ["影像連線中", "warn"],
@@ -168,6 +184,7 @@ const video = $("video");
 const seen = new Set();          // 目前清單中的 event_id，用來排除重複
 let streams = [];
 let current = null;              // 目前觀看的 stream id
+let currentSource = "";          // 目前播放的影片來源，改變時需重新連接影像
 let socketDelay = 1000;
 let videoTimer = 0;
 
@@ -205,21 +222,33 @@ video.addEventListener("error", () => {
   videoTimer = setTimeout(playVideo, 3000);
 });
 
+function cancelSeek() {
+  clearTimeout(seekTimer);
+  seekTimer = 0;
+  dragging = false;
+}
+
 function selectStream(id) {
   if (id !== current) {             // 換到另一路時，放棄尚未送出的拖曳
-    clearTimeout(seekTimer);
-    seekTimer = 0;
-    dragging = false;
+    cancelSeek();
+    showUploadError("");
   }
   current = id;
   const stream = streams.find((item) => item.id === id);
-  $("location-label").textContent = stream.location.is_demo ? "示範座標，非實際位置（緯度, 經度）" : "位置（緯度, 經度）";
-  $("location").textContent = `${stream.location.lat.toFixed(5)}, ${stream.location.lng.toFixed(5)}`;
+  currentSource = sourceKey(stream.source);
+  showLocation(stream);
   showStats(stream);
   playVideo();
 }
 
+function showLocation(stream) {
+  $("location-label").textContent = stream.location.is_demo ? "示範座標，非實際位置（緯度, 經度）" : "位置（緯度, 經度）";
+  $("location").textContent = `${stream.location.lat.toFixed(5)}, ${stream.location.lng.toFixed(5)}`;
+}
+
 function showStats(stats) {
+  showSource(stats.source);
+  showAnalysis(stats.source, stats.mode);
   const [text, level] = STATES[stats.status] ?? [stats.status, "warn"];
   const paused = stats.status === "connected" && stats.playback?.paused;
   setState($("stream-state"), paused ? "影片已暫停" : text, paused ? "warn" : level);
@@ -280,7 +309,7 @@ function drawPosition() {
 }
 
 async function sendPlayback(change) {
-  const [id, stream] = [++commandId, current];
+  const [id, stream, source] = [++commandId, current, currentSource];
   commands += 1;
   try {
     const response = await fetch(`/api/streams/${encodeURIComponent(stream)}/playback`, {
@@ -290,7 +319,8 @@ async function sendPlayback(change) {
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const state = await response.json();
-    if (id === commandId && stream === current && !dragging) setPlayback(state);
+    const same = stream === current && source === currentSource;
+    if (id === commandId && same && !dragging) setPlayback(state);
   } catch (error) {
     console.error(error);           // 由下一次統計訊息還原為實際狀態
   } finally {
@@ -364,6 +394,158 @@ $("mode-picker").addEventListener("change", async (event) => {
   }
 });
 
+/* ---------- 影片來源與上傳 ---------- */
+
+let uploading = null;            // 進行中的 XMLHttpRequest
+
+const sourceKey = (source) => (source.active === "upload" ? source.upload.id : "default");
+
+/* 切換可能來自其他分頁，因此以伺服器回報的來源為準。 */
+function showSource(source) {
+  const picker = $("source-picker");
+  picker.hidden = !source.upload;
+  const labels = [["default", DEFAULT_SOURCES[source.default_type]]];
+  if (source.upload) labels.push(["upload", `上傳：${source.upload.name}`]);
+  if ([...picker.options].map((option) => option.text).join("\n") !== labels.map(([, text]) => text).join("\n")) {
+    picker.replaceChildren(...labels.map(([value, text]) => new Option(text, value)));
+    picker.value = source.active;
+  }
+  if (!picker.disabled && document.activeElement !== picker) picker.value = source.active;
+  picker.title = picker.selectedOptions[0].text;
+  $("upload").hidden = source.max_upload_mb == null && !uploading;
+  $("upload").dataset.limit = source.max_upload_mb ?? "";
+
+  if (sourceKey(source) === currentSource) return;
+  currentSource = sourceKey(source);
+  cancelSeek();
+  setPlayback(null);                // 新影片的長度由下一次統計訊息提供
+  playVideo();
+  refreshLocation(current).catch(console.error);
+}
+
+/* 上傳影片的拍攝地點未知，座標是否為示範會隨來源改變。 */
+async function refreshLocation(id) {
+  const stream = (await getJson("/api/streams")).find((item) => item.id === id);
+  if (stream && id === current) showLocation(stream);
+}
+
+function applySource(stream, source) {
+  const item = streams.find((entry) => entry.id === stream);
+  if (item) item.source = source;
+  if (stream !== current) return;
+  showSource(source);
+  showAnalysis(source, $("mode-picker").value);
+}
+
+/* 只有正在觀看尚未分析的上傳影片時才能開始；分析中則隨時可以取消。 */
+function showAnalysis({ active, analysis }, mode) {
+  const button = $("analyze");
+  const running = analysis?.state === "running";
+  button.hidden = !running && !(active === "upload" && analysis?.state === "idle");
+  button.dataset.running = running ? "1" : "";
+  button.textContent = running ? "取消分析" : "開始預先分析";
+
+  let text = "";
+  if (running) {
+    const left = analysis.remaining_seconds;
+    text = `正在預先分析上傳影片：${Math.floor(analysis.progress * 100)}%`;
+    if (left != null) text += left < 60 ? "，剩不到 1 分鐘" : `，約剩 ${Math.ceil(left / 60)} 分鐘`;
+    text += mode === "replay" ? "。" : "。期間暫停即時辨識，影片仍可播放。";
+  } else if (active === "upload" && analysis?.error) {
+    text = `${analysis.error}。`;
+  }
+  $("analysis-note").textContent = text;
+  $("analysis-note").hidden = !text;
+}
+
+$("analyze").addEventListener("click", async (event) => {
+  const button = event.target;
+  const stream = current;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/streams/${encodeURIComponent(stream)}/analysis`, {
+      method: button.dataset.running ? "DELETE" : "POST",
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    applySource(stream, await response.json());
+  } catch (error) {
+    console.error(error);           // 由下一次統計訊息還原為實際狀態
+  } finally {
+    button.disabled = false;
+  }
+});
+
+function showUploadError(text) {
+  $("upload-error").textContent = text;
+  $("upload-error").hidden = !text;
+}
+
+function showUploadProgress(text) {
+  $("upload").textContent = text || "上傳影片";
+}
+
+function uploadFile(file) {
+  const stream = current;
+  const limit = Number($("upload").dataset.limit);
+  showUploadError("");
+  if (!file.name.toLowerCase().endsWith(".mp4")) return showUploadError("只支援 MP4 影片。");
+  if (file.size > limit * 1024 ** 2) return showUploadError(`影片超過 ${limit} MB 上限。`);
+
+  // fetch 無法回報上傳進度，因此使用 XMLHttpRequest
+  const request = uploading = new XMLHttpRequest();
+  request.open("PUT", `/api/streams/${encodeURIComponent(stream)}/upload?name=${encodeURIComponent(file.name)}`);
+  request.responseType = "json";
+  request.upload.addEventListener("progress", ({ loaded, total }) => {
+    showUploadProgress(`取消上傳（${Math.floor((loaded / total) * 100)}%）`);
+  });
+  request.upload.addEventListener("load", () => {
+    showUploadProgress("正在檢查影片");
+    $("upload").disabled = true;    // 已全部送達，無法再取消
+  });
+  request.addEventListener("load", () => {
+    if (request.status === 200) return applySource(stream, request.response);
+    const detail = request.response?.detail;
+    showUploadError(typeof detail === "string" ? `${detail}。` : `上傳失敗（HTTP ${request.status}）。`);
+  });
+  request.addEventListener("error", () => showUploadError("上傳中斷，請確認服務仍在執行後再試一次。"));
+  request.addEventListener("loadend", () => {
+    uploading = null;
+    $("upload").disabled = false;
+    showUploadProgress("");
+  });
+  showUploadProgress("取消上傳（0%）");
+  request.send(file);
+}
+
+$("upload").addEventListener("click", () => {
+  if (uploading) uploading.abort(); else $("upload-file").click();
+});
+$("upload-file").addEventListener("change", (event) => {
+  const [file] = event.target.files;
+  if (file) uploadFile(file);
+  event.target.value = "";          // 允許再次選擇同一個檔案
+});
+
+$("source-picker").addEventListener("change", async (event) => {
+  const picker = event.target;
+  const stream = current;
+  picker.disabled = true;
+  try {
+    const response = await fetch(`/api/streams/${encodeURIComponent(stream)}/source`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: picker.value }),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    applySource(stream, await response.json());
+  } catch (error) {
+    console.error(error);
+  } finally {
+    picker.disabled = false;        // 失敗時由下一次統計訊息還原為實際來源
+    picker.blur();
+  }
+});
+
 $("picker").addEventListener("change", (event) => selectStream(event.target.value));
 
 /* ---------- 事件 ---------- */
@@ -388,6 +570,10 @@ function addEvent(event, isNew) {
   time.title = date.toLocaleString("zh-TW", { hour12: false });
   const stream = streams.find((entry) => entry.id === event.stream_id);
   const place = cell("span", stream?.name ?? event.stream_id);
+  // 可上傳影片的串流一律標示來源，才分得出事件來自範例影片或上傳影片
+  const source = event.source_name
+    ?? (stream?.source.max_upload_mb == null ? "" : DEFAULT_SOURCES[stream.source.default_type]);
+  if (source) place.append(`，${source}`);
   if (event.zone) place.append("，", cell("span", event.zone, "zone"));
   item.append(
     cell("strong", LABELS[event.label] ?? event.label),
@@ -470,9 +656,7 @@ function connect() {
     $("fps").textContent = $("capture-fps").textContent = "–";
     // 伺服器正常關閉時 <img> 不會觸發 error，需主動移除停住的舊畫面
     clearTimeout(videoTimer);
-    clearTimeout(seekTimer);
-    seekTimer = 0;
-    dragging = false;
+    cancelSeek();
     setPlayback(null);
     video.removeAttribute("src");
     showNotice("與伺服器中斷連線，恢復後會自動播放");

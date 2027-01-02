@@ -33,6 +33,10 @@ streams:
     location: { lat: 25.0478, lng: 121.5170, is_demo: true }
     roi_polygons: []
 
+uploads:
+  dir: uploads                # 上傳影片的存放位置；mock_mode 為 true 時不開放上傳
+  max_size_mb: 2048
+
 events:
   cooldown_seconds: 10        # 同一串流、同一區域、同一類別的最短事件間隔
   webhook_url: "${WEBHOOK_URL:-}"
